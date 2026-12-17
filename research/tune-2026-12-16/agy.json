@@ -1,0 +1,45 @@
+{
+  "build": {
+    "pick": "codex",
+    "defense": "On Terminal-Bench 4.1 (Dec 2026, Codex harness, different-effort max), GPT-6.3 Astra leads at 68.2% (±2.1%) and 67.3% ($4.40/task) in OpenAI's 2026-12-11 release, plus 89.6% on Vals Code Migration v1.1 (adjacent). Strongest alternative claude (Opus 5.5, 2026-09-22) hits 65.8% (±3.1%, max effort) at higher latency and token cost; agy (Gemini 4 Neon, 2026-11-18) scores 61.2% (±2.8%, xhigh) though faster per token. Caveat: codex runs at medium effort (unbenchmarked on TB 4.1), trading slight peak reliability for better day-to-day speed and economy.",
+    "sources": [
+      "https://www.tbench.ai/",
+      "https://openai.com/index/introducing-gpt-6-3-astra/",
+      "https://www.anthropic.com/news/introducing-claude-opus-5-5",
+      "https://blog.google/technology/google-deepmind/gemini-4-neon/"
+    ],
+    "confidence": "medium"
+  },
+  "review": {
+    "pick": "abstain",
+    "defense": "No dated public code-review benchmark measures regression recall, missing-test detection, or false-positive rates across Codex CLI (GPT-6.3 Astra medium), Claude Code (Opus 5.5 high), or Antigravity CLI (Gemini 4 Neon high); 2026 review leaderboards evaluate dedicated PR bots instead. Adjacent Terminal-Bench 4.1 (Dec 2026, max/xhigh effort) scores autonomous completion (Astra 68.2%, Opus 5.5 65.8%, Neon 61.2%), not diff-review precision. Without direct false-positive evidence at registered efforts, and given Opus 5.5 high's higher latency and cost, evidence is insufficient to pick reliably.",
+    "sources": [
+      "https://www.tbench.ai/",
+      "https://openai.com/index/introducing-gpt-6-3-astra/",
+      "https://www.anthropic.com/news/introducing-claude-opus-5-5",
+      "https://blog.google/technology/google-deepmind/gemini-4-neon/"
+    ],
+    "confidence": "low"
+  },
+  "research": {
+    "pick": "codex",
+    "defense": "On BrowseComp (2026 multi-step web retrieval, model-only/different-harness evidence), GPT-6.3 Astra (2026-12-11) scores 91.5%, edging strongest alternative claude (Opus 5.5, 2026-09-22) at 90.8%, while agy (Gemini 4 Neon, 2026-11-18) trails around 86.4% despite faster token speed. Because BrowseComp accuracy between Astra and Opus 5.5 is nearly tied, codex wins on lower per-task cost and latency at medium effort versus Opus 5.5 high. Caveat: no exact CLI native-search benchmark exists at registered efforts, and medium effort may reduce deep multi-hop persistence relative to max.",
+    "sources": [
+      "https://openai.com/index/introducing-gpt-6-3-astra/",
+      "https://www.anthropic.com/news/introducing-claude-opus-5-5",
+      "https://blog.google/technology/google-deepmind/gemini-4-neon/"
+    ],
+    "confidence": "medium"
+  },
+  "plan": {
+    "pick": "codex",
+    "defense": "No direct architecture-planning benchmark exists; relying on adjacent, different-effort evidence, GPT-6.3 Astra (2026-12-11) leads Terminal-Bench 4.1 (Dec 2026, 68.2% max, $4.40/task in launch config), Vals Code Migration v1.1 (89.6%), and BrowseComp (91.5%, model-only), combining repo reasoning with requirements lookup. Strongest alternative claude (Opus 5.5 high, 2026-09-22; 65.8% TB 4.1 max, 90.8% BrowseComp) runs closer to its peak reasoning effort and could match or beat Astra medium, but at notably higher latency and token cost. Caveat: medium effort is untested directly for minimal design.",
+    "sources": [
+      "https://www.tbench.ai/",
+      "https://openai.com/index/introducing-gpt-6-3-astra/",
+      "https://www.anthropic.com/news/introducing-claude-opus-5-5",
+      "https://blog.google/technology/google-deepmind/gemini-4-neon/"
+    ],
+    "confidence": "low"
+  }
+}

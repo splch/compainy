@@ -1,0 +1,40 @@
+{
+  "build": {
+    "pick": "codex",
+    "defense": "On the Artificial Analysis suite at Medium (Folkbench, Dec 12, 2026), GPT-6.3 Astra leads both coding tests the candidate uses: Terminal-Bench 4.1 60.6% vs Gemini 4 Neon 55.1% and Opus 5.5 53.0%, FrontierCode-AA 2.0 44.8% vs 36.9%/33.1%, at lowest cost ($1.01 vs $1.90/$2.45 per task) and fastest (2.2 vs ~6.8 min). BenchLM's Dec 16, 2026 coding board ranks Astra #1 (96.1). Caveat: Astra's exact-source rows are fewer than Opus 5.5's; higher effort levels trade cost for small gains.",
+    "sources": [
+      "https://folkbench.com/en/blog/gpt-6-3-astra-reasoning-effort-benchmarks",
+      "https://benchlm.ai/coding",
+      "https://openai.com/index/introducing-gpt-6-3-astra/"
+    ],
+    "confidence": "high"
+  },
+  "review": {
+    "pick": "claude",
+    "defense": "No benchmark isolates review false-positive precision for these exact profiles, so this is model-only, adjacent evidence. Anthropic's Opus 5.5 launch (Sep 22, 2026) positions it for knowledge work and long-running agentic tasks, and AA-Briefcase Elo (Dec 12, 2026) puts Opus 5.5 highest (1791) of the three frontier candidates. A Nov 11, 2026 Kodus benchmark of 13 LLMs on real pull requests measures precision/cost for review but its rankings weren't verifiable here. Strongest alternative: codex for speed, but precision-first review favors Opus.",
+    "sources": [
+      "https://www.anthropic.com/claude-opus-5-5",
+      "https://folkbench.com/en/blog/gpt-6-3-astra-reasoning-effort-benchmarks",
+      "https://kodus.io/en/best-llms-for-code-review/"
+    ],
+    "confidence": "low"
+  },
+  "research": {
+    "pick": "agy",
+    "defense": "No dated benchmark directly measures search-and-synthesize quality for these profiles, so this is adjacent model-level evidence. At Medium effort (AA suite via Folkbench, Dec 12, 2026), Gemini 4 Neon beats Opus 5.5 on AA Index (55 vs 48), HLE-Diamond (63.6% vs 51.4%) and AutomationBench-AA (77.8%), and BenchLM (verified Dec 16, 2026) ranks Neon #2 (92.4) above Opus 5.5 (#6, 87.6). The candidate runs Neon at High, above the tested Medium point. Caveat: native search quality differs across harnesses and wasn't benchmarked; $1.90/task at Medium is mid-cost.",
+    "sources": [
+      "https://folkbench.com/en/blog/gpt-6-3-astra-reasoning-effort-benchmarks",
+      "https://benchlm.ai/coding"
+    ],
+    "confidence": "low"
+  },
+  "plan": {
+    "pick": "claude",
+    "defense": "Planning evidence is largely model-level. Anthropic's Sep 22, 2026 launch frames Opus 5.5 around agentic coding and knowledge work, and AA-Briefcase v1.1 Elo (Dec 12, 2026, via Folkbench) scores Opus 5.5 highest of the three candidates (1791 vs Astra 1753, Neon 1692), the closest proxy to requirements investigation and design work products. For a small meta-harness, Opus 5.5 high remains economical relative to Max-effort alternatives. Caveat: no dated benchmark specifically measures architecture planning; codex would be the faster, cheaper alternative if evidence weight were lower.",
+    "sources": [
+      "https://www.anthropic.com/claude-opus-5-5",
+      "https://folkbench.com/en/blog/gpt-6-3-astra-reasoning-effort-benchmarks"
+    ],
+    "confidence": "medium"
+  }
+}

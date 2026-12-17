@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""compainy [-p | --print] [--dry-run] [@role] [task ...]
+compainy tune
+
+Roles: ask (default), build, review, sensitive (local only).
+-p prints one reply. --dry-run previews the route. -- ends option parsing."""
+import difflib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import readline  # enable native editing for input()
+import shlex
+import subprocess
+import sys
+import tempfile
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+
+EXE = Path(__file__).resolve()
+CONFIG = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "compainy/config.toml"
+
+
+def classify(task):
+    line = " ".join(task.partition("\n")[0].lower().split())
+    line = re.sub(r"\bcase sensitive(?=$|[.,!?])", "case-sensitive", line)
+    if re.search(r"(?<![-\w])sensitive\b|\blocal[ -]only\b|keep (this |it )?private", line):
+        return "sensitive"
+    line = re.sub(r"^(please |can you |could you |would you )+", "", line)
+    if re.match(r"(how|why|what|where|when|which|who|should|is|are|does|do (i|we|you)|can|could|would)\b", line):
+        return "ask"
+    changes = r"(any )?(code |file )?(edits?|changes?|modifications?)"
+    no_edit = re.search(rf"\b(read[ -]only|(no[ -]|without (making )?){changes}|"
+                        r"without (editing|changing|modifying|writing|touching)(?=$|[.,!?]| (anything|files|code)\b)|"
+                        rf"(do not|don['’]t|never) (edit|fix|change|modify|write|implement|patch|update|touch|make {changes}))\b", line)
+    if not no_edit and re.search(r"(?:^|\bthen |\band |[;,]\s*)(make(?! (sure|a plan)\b)|fix|build|implement|add|write|create|update|"
+                                 r"change|modify|edit|refactor|remove|delete|patch|rename|migrate|install|run tests)\b", line):
+        return "build"
+    if re.match(r"(explain|plan|research|investigate|describe|suggest)\b", line):
+        return "ask"
+    return "review" if re.search(r"\b(review|audit|critique|check (this|the) (diff|patch|pr)|find bugs)\b", line) else "ask"
+
+
+def alfred(task, once):
+    # No proxy, redirects, plugins, tool calls or remote fallback.
+    messages = []
+    try:
+        cfg = json.loads((Path.home() / ".pi/agent/models.json").read_bytes())
+        server = cfg["providers"]["llama-server"]
+        if server["baseUrl"].rstrip("/") != "http://127.0.0.1:8090/v1":
+            raise ValueError
+        key = os.getenv(server["apiKey"], server["apiKey"])
+        while task:
+            messages.append(dict(role="user", content=task))
+            conn = http.client.HTTPConnection("127.0.0.1", 8090, timeout=300)
+            conn.request("POST", "/v1/chat/completions", json.dumps(dict(model="alfred", messages=messages)),
+                         {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    raise ValueError
+                answer = json.load(response)["choices"][0]["message"]["content"]
+            conn.close()
+            if not isinstance(answer, str) or not answer.strip():
+                raise ValueError
+            print(answer)
+            if once:
+                return
+            messages.append(dict(role="assistant", content=answer))
+            task = input("alfred> ")
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, IndexError):
+        sys.exit("Alfred unavailable. Stopped locally.")
+
+
+def command(profile, mode, task, build=False):
+    args = profile[mode]
+    if not isinstance(args, list) or not args:
+        raise ValueError(f"Expected an argument list for {mode}")
+    flags = list(profile.get("flags", []))
+    if mode != "vote" or args[0] == "agy":
+        flags += profile.get("builder" if build else "readonly", [])
+    # Insert flags before the prompt option or the end-of-options marker.
+    pos = args.index("{prompt}") if "{prompt}" in args else len(args)
+    if pos > 1 and (args[pos - 1] == "--" or (pos < len(args) and args[pos - 1].startswith("-"))):
+        pos -= 1
+    argv = [os.path.expanduser(x) for x in args[:pos] + flags + args[pos:]]
+    if "{prompt}" in args:
+        argv[argv.index("{prompt}")] = task
+        return argv, None
+    return (argv, task) if mode == "print" else (argv + [task], None)
+
+
+def run(argv, data, cwd=None):
+    stream = argv[0] == "agy" and "--input-format" in argv
+    if stream:
+        data = json.dumps(dict(event="user", message=dict(content=data))) + "\n"
+    output = subprocess.run(argv, text=True, input=data or "", cwd=cwd, timeout=480, check=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if cwd else None).stdout
+    if not stream:
+        return output
+    for line in output.splitlines():
+        try:
+            match json.loads(line):
+                case {"event": "result", "result": {"status": "SUCCESS", "response": str(answer)}}:
+                    return answer
+        except json.JSONDecodeError:
+            continue
+    raise ValueError("agy returned no successful result")
+
+
+def serve(routes, profiles):
+    """Codex's sandbox cannot reliably start authenticated sibling CLIs."""
+    os.environ["COMPAINY_CHILD"] = "1"
+    roles = [r for r, name in routes.items() if r not in ("build", "sensitive")
+             and profiles.get(name, {}).get("print")]
+    schema = dict(type="object", required=["role", "brief"], properties={
+        "role": dict(type="string", enum=roles), "brief": dict(type="string")})
+    tool = dict(name="delegate", description="Ask a read-only agent. Include the relevant diff or context.",
+                inputSchema=schema, annotations={"readOnlyHint": all(profiles[routes[r]].get("readonly") for r in roles)})
+    for line in sys.stdin:
+        req = json.loads(line)
+        if "id" not in req:
+            continue
+        reply = dict(jsonrpc="2.0", id=req["id"])
+        method, params = req["method"], req.get("params", {})
+        if method == "initialize":
+            reply["result"] = dict(protocolVersion=params["protocolVersion"], capabilities={"tools": {}},
+                                   serverInfo=dict(name="compainy", version="1"))
+        elif method == "tools/list":
+            reply["result"] = {"tools": [tool]}
+        elif method == "tools/call":
+            try:
+                args = params["arguments"]
+                if params["name"] != "delegate" or args["role"] not in roles:
+                    raise ValueError("Unsupported delegation")
+                result = run(*command(profiles[routes[args["role"]]], "print", args["brief"]))
+                reply["result"] = dict(content=[dict(type="text", text=result)])
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
+                reply["result"] = dict(isError=True, content=[dict(type="text", text=type(e).__name__)])
+        elif method == "ping":
+            reply["result"] = {}
+        else:
+            reply["error"] = dict(code=-32601, message="Method not found")
+        print(json.dumps(reply), flush=True)
+
+
+def tune(original, cfg):
+    profiles, routes = cfg.get("profiles", {}), cfg.get("routes", {})
+    roles = [role for role in routes if role != "sensitive"]
+    targets = {n: p.get("model", n) for n, p in profiles.items() if "interactive" in p and "print" in p}
+    voters = {p.get("model", n): n for n, p in profiles.items() if p.get("vote")}
+    prompt = f"""Independently search the public web now, using only web search tools.
+No shell, local data, edits or delegation. Compare reliability, speed and cost for software work.
+For each role in {roles} pick one of {json.dumps(targets)} or abstain.
+Ask covers answering, investigation and plans. Build makes tested changes. Review finds defects.
+Use current, dated benchmarks. Mention differences in effort or harness. Abstain if search fails.
+Return ONLY JSON keyed by role, each value {{"pick":"profile ID or abstain",
+"defense":"one sentence", "sources":["direct public URL"]}}."""
+
+    def survey(name):
+        print(f"Surveying {name}…", file=sys.stderr)
+        try:
+            with tempfile.TemporaryDirectory() as cwd:
+                raw = run(*command(profiles[name], "vote", prompt), cwd=cwd)
+            ballot = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+            return ballot if isinstance(ballot, dict) else {}
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            print(f"{name} abstained ({type(e).__name__})", file=sys.stderr)
+            return {}
+
+    votes = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for name, ballot in zip(voters.values(), pool.map(survey, voters.values())):
+            for role in roles:
+                item = ballot.get(role)
+                if not isinstance(item, dict):
+                    continue
+                pick, why, urls = (item.get(k) for k in ("pick", "defense", "sources"))
+                if (isinstance(pick, str) and pick in targets and isinstance(why, str) and why.strip()
+                    and isinstance(urls, list) and urls and all(isinstance(u, str) and
+                        re.fullmatch(r"https?://[\w.-]+\.[a-zA-Z]{2,}[^\s]*", u) for u in urls)):
+                    print(f"{name} · {role} → {pick}", json.dumps([why, *urls], ensure_ascii=False))
+                    key = role, pick
+                    votes[key] = votes.get(key, 0) + 1
+    changes = {r: n for (r, n), count in votes.items()
+               if count >= 2 and count * 2 > len(voters) and n != routes[r]}
+    if not changes:
+        return print("No majority for a change.")
+    # Edit only the route values, preserving comments and all other settings.
+    updated = original
+    for role, name in changes.items():
+        updated = re.sub(rf"(?m)^(\s*{re.escape(role)}\s*=\s*)[\"'][\w-]+[\"']",
+                         lambda m: m[1] + json.dumps(name), updated, count=1)
+    if tomllib.loads(updated) != cfg | {"routes": routes | changes}:
+        sys.exit("Cannot safely update this TOML layout.")
+    print("".join(difflib.unified_diff(original.splitlines(True), updated.splitlines(True), "current", "proposed")))
+    if sys.stdin.isatty() and input("Apply changes? [y/N] ").strip().lower() in ("y", "yes"):
+        if CONFIG.exists() and CONFIG.read_text() != original:
+            sys.exit("Configuration changed during tuning.")
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=CONFIG.parent, delete=False) as f:
+            f.write(updated)
+        os.replace(f.name, CONFIG)
+        print(f"Saved {CONFIG}")
+
+
+def main():
+    # Reserve only whole options. Unknown flags are ordinary prompt text.
+    argv = sys.argv[1:]
+    end = argv.index("--") if "--" in argv else len(argv)
+    args, literal = argv[:end], argv[end + 1:]
+    dry = "--dry-run" in args
+    once = "-p" in args or "--print" in args
+    words = [word for word in args if word not in ("-p", "--print", "--dry-run")]
+    if words and words[0] in ("-h", "--help"):
+        return print(__doc__)
+    path = CONFIG if CONFIG.exists() else EXE.with_suffix(".toml")
+    original = path.read_text()
+    cfg = tomllib.loads(original)
+    routes, profiles = cfg.get("routes", {}), cfg.get("profiles", {})
+    if routes.get("sensitive") != "alfred":
+        raise ValueError("@sensitive is reserved for Alfred")
+    if words == ["tune"] and not literal:
+        return print(path) if dry else tune(original, cfg)
+    if words == ["_serve"] and not literal:
+        return serve(routes, profiles)
+
+    piped = not sys.stdin.isatty()
+    mode = "print" if once or piped else "interactive"
+    text = " ".join(words + literal).strip()
+    data = sys.stdin.read() if piped else ""
+    if not text and data.startswith("@"):
+        text, _, data = data.partition("\n")
+    if not text and not piped:
+        text = input("compainy › ").strip()
+    explicit = text.startswith("@") and (not literal or bool(words))
+    if explicit:
+        head, _, text = text.partition(" ")
+        role = head[1:]
+    else:
+        role = classify(text.lstrip() or data.lstrip())
+    if role not in routes:
+        raise ValueError(f"missing route @{role}. Add {role} to [routes] in {path}")
+    if explicit and not text and not piped and not dry:
+        text = input(f"{role} › ")
+    task = "\n".join(filter(None, (text, data)))
+    if not task.strip() and not (explicit and dry):
+        raise ValueError("empty task")
+    name = routes[role]
+    profile = profiles.get(name, {})
+    if role != "sensitive" and not profile.get(mode):
+        raise ValueError(f"@{role} requires [profiles.{name}] with a {mode} command in {path}")
+    if role == "build" and os.getenv("COMPAINY_CHILD"):
+        raise ValueError("only the lead can build")
+    route = f"{role} -> {name} ({mode})"
+    if dry:
+        return print(route)
+    print(route, file=sys.stderr)
+    if role == "sensitive":
+        return alfred(task, mode == "print")
+
+    os.environ["COMPAINY_CHILD"] = "1"
+    extra = []
+    if role == "build":
+        delegate = f"pipe a brief to {shlex.quote(str(EXE))} -p @ROLE"
+        if profile[mode][0] == "codex":
+            extra = ["-c", f'mcp_servers.compainy={{command={json.dumps(str(EXE))}, args=["_serve"], '
+                     'env_vars=["XDG_CONFIG_HOME"], tool_timeout_sec=500}']
+            delegate = "call the compainy delegate MCP tool with a role and brief"
+        task = (f"You are the sole writer. To delegate, {delegate}. Use ask for research and review for an "
+                "independent review with the relevant diff. Never use native subagents.\n\n" + task)
+    argv, data = command(profile, mode, task, role == "build")
+    argv[1:1] = extra
+    if mode == "interactive":
+        os.execvp(argv[0], argv)
+    if role != "build" or "--input-format" in argv:
+        return print(run(argv, data).rstrip("\n"))
+    result = subprocess.run(argv, input=data or "", text=True, timeout=900)
+    sys.exit(result.returncode)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except EOFError:
+        pass
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except subprocess.TimeoutExpired:
+        sys.exit("compainy: agent timed out")
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        sys.exit(f"compainy: {error}")

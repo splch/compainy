@@ -1,0 +1,10 @@
+{
+  "roles": {
+    "explore": "Deliver grounded answers, codebase context, or root-cause findings without modifying files.",
+    "plan": "Produce a concrete technical design or step-by-step implementation plan without editing files.",
+    "build": "Deliver working, verified repository changes for features, bug fixes, or refactors.",
+    "review": "Identify defects, regressions, and gaps in code, diffs, or plans as an independent check."
+  },
+  "fallback": "build",
+  "why": "These four roles split day-to-day software work into mutually exclusive outcomes—discovering facts, deciding an approach, making verified changes, and critiquing work—each justifying its own harness assignment with build as the end-to-end fallback."
+}
