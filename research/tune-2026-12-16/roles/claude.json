@@ -1,9 +1,0 @@
-{
-  "roles": {
-    "build": "Produce a working change to the codebase, such as a feature, fix, refactor or test, that the user can accept.",
-    "review": "Deliver an independent verdict with concrete findings on an existing change or code, without modifying it.",
-    "ask": "Return an answer, explanation, investigation or plan about the code or project, without modifying anything."
-  },
-  "fallback": "build",
-  "why": "The roles split on the deliverable: a change, a critique of a change, or knowledge with no change; review needs its own assignment so the critic is independent of the author, and ask can go to a read-only, faster agent."
-}

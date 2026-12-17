@@ -1,8 +1,0 @@
-{
-  "roles": {
-    "inspect": "Return findings, explanations, recommendations, or a plan.",
-    "change": "Deliver a working, verified change to the project."
-  },
-  "fallback": "inspect",
-  "why": "Whether the requested outcome requires modifying the project is a clear boundary that justifies separate assignments."
-}
