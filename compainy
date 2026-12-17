@@ -250,23 +250,6 @@ def remember(history, task, answer, limit):
         size -= len(history.popleft())
 
 
-def watch_reattach(directory, replay):
-    # shpool updates forward.env before SIGWINCH on attach, but not on resize.
-    env = Path(directory) / "forward.env"
-    attached = None
-
-    def resize(*_):
-        nonlocal attached
-        with suppress(OSError):
-            stamp = env.stat().st_mtime_ns
-            if stamp != attached and (message := replay()):
-                os.write(2, (message + "\n").encode())
-            attached = stamp
-
-    resize()
-    signal.signal(signal.SIGWINCH, resize)
-
-
 def main():
     # Reserve only whole options. Unknown flags are ordinary prompt text.
     argv = sys.argv[1:]
@@ -300,9 +283,22 @@ def main():
     commands = not literal or bool(words)
     history = deque()
     role = pinned = last = None
+    if chat and (directory := os.getenv("SHPOOL_SESSION_DIR")):
+        # shpool refreshes forward.env only on attach. Both attach and resize send SIGWINCH.
+        env = Path(directory) / "forward.env"
+        attached = None
+
+        def resize(*_):
+            nonlocal attached
+            with suppress(OSError):
+                stamp = env.stat().st_mtime_ns
+                if last and stamp != attached:
+                    os.write(2, (last + "\n").encode())
+                attached = stamp
+
+        resize()
+        signal.signal(signal.SIGWINCH, resize)
     if chat:
-        if directory := os.getenv("SHPOOL_SESSION_DIR"):
-            watch_reattach(directory, lambda: last)
         # Import after SIGWINCH setup so readline redraws the prompt after us.
         import readline
         readline.set_auto_history(False)
@@ -327,8 +323,7 @@ def main():
                 continue
         if not task and not data.strip():
             raise ValueError("empty task")
-        target = "Routing"
-        last = "Routing…"
+        target, last = "Routing", "Routing…"
         try:
             if commands and task.startswith("@"):
                 selected, _, task = task[1:].partition(" ")
@@ -341,8 +336,7 @@ def main():
             role = selected
             target = f"@{role}"
             if not task and not (piped or dry):
-                pinned = role
-                last = None
+                pinned, last = role, None
                 continue
             pinned = role if role in private else None
             task = "\n".join(filter(None, (task, data)))

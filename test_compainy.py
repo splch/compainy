@@ -215,12 +215,9 @@ EOF
             return "full reply" * 1000
 
         def inputs():
-            yield "@ask test"
-            reconnect()
-            yield "/new"
-            reconnect()
-            yield "@sensitive secret"
-            reconnect()
+            for line in ("@ask test", "/new", "@sensitive secret"):
+                yield line
+                reconnect()
 
         with patch("os.write") as output:
             agents, _, _ = self.chat(inputs(), worker, ["private"])
