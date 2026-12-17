@@ -3,6 +3,7 @@ import json
 import os
 import pty
 import runpy
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -186,15 +187,52 @@ EOF
         self.assertEqual(out.count("done"), 1)
 
     def chat(self, lines, replies, choices):
+        lines = iter(lines)
         remote, local = Mock(side_effect=replies), Mock(side_effect=choices)
-        with patch.dict(os.environ, self.env, clear=True), patch("sys.argv", ["compainy", lines[0]]), \
+        with patch.dict(os.environ, self.env, clear=True), patch("sys.argv", ["compainy", next(lines)]), \
              patch("sys.stdin.isatty", return_value=True), patch("builtins.print"), \
-             patch("builtins.input", side_effect=lines[1:] + ["/quit"]):
+             patch("builtins.input", side_effect=lambda _: next(lines, "/quit")):
             main = runpy.run_path(str(CLI))["main"]
             with patch.dict(main.__globals__, run=remote, local=local):
                 main()
         agents = [call.args[0]["print"][0] for call in remote.call_args_list]
         return agents, [c.args[1] for c in remote.call_args_list], [c.args[1] for c in local.call_args_list]
+
+    def test_reattach(self):
+        self.env["SHPOOL_SESSION_DIR"] = str(self.home)
+        env = self.home / "forward.env"
+        env.touch()
+        self.addCleanup(signal.signal, signal.SIGWINCH, signal.getsignal(signal.SIGWINCH))
+
+        def reconnect():
+            stamp = env.stat().st_mtime_ns + 1_000_000_000
+            os.utime(env, ns=(stamp, stamp))
+            signal.raise_signal(signal.SIGWINCH)
+            signal.raise_signal(signal.SIGWINCH)  # ordinary resize
+
+        def worker(*args, **kwargs):
+            reconnect()
+            return "full reply" * 1000
+
+        def inputs():
+            yield "@ask test"
+            reconnect()
+            yield "/new"
+            reconnect()
+            yield "@sensitive secret"
+            reconnect()
+
+        with patch("os.write") as output:
+            agents, _, _ = self.chat(inputs(), worker, ["private"])
+        self.assertEqual(agents, ["agy"])
+        self.assertEqual([c.args[1].decode() for c in output.call_args_list],
+                         ["@ask still working…\n", "full reply" * 1000 + "\n"])
+
+    def test_last(self):
+        _, err = self.transcript("@ask hi\n/last\n/new\n/last\n/quit\n")
+        self.assertEqual(err.splitlines().count("agy"), 1)
+        self.assertIn("Nothing to replay.", err)
+        self.assertEqual(err.count("working…"), 1)
 
     def test_chat_context(self):
         _, sent, prompts = self.chat(

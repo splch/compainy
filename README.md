@@ -13,6 +13,8 @@ git diff | ./compainy @review 'Find bugs'
 
 Try “write a plan”, “build this”, then “review the changes”. Local Alfred chooses a role each turn. Agents share up to 8,000 characters of history. Use `@role` inline or alone to choose the next agent. `Ctrl-C` cancels, `/new` resets and `/quit` exits.
 
+For SSH, run Compainy inside `shpool` (`simple` restore mode). Reattaching shows the latest reply or the running request’s status without repeating the work. `/last` replays it in any chat. Replay stays in memory, skips private replies and clears on `/new` or exit.
+
 `-p`, `--print` and pipes give one reply on stdout. Activity goes to stderr. The router sees stdin only when you omit the task.
 
 ## Alfred and privacy
