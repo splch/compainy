@@ -2,15 +2,14 @@
 ask       = "agy"
 build     = "codex"
 review    = "claude"
-sensitive = "alfred" # Fixed local route
+sensitive = "alfred"
 
-# Interactive commands receive a final argument. Print commands read stdin
-# unless {prompt} is present. Each vote command opts one model into tune.
+# print reads stdin unless {prompt} specifies an argument.
 [profiles.codex]
 model = "GPT-6.3 Astra medium"
 interactive = ["codex"]
 print = ["codex", "exec", "--skip-git-repo-check"]
-# This also works after 'exec', where a preceding -a never can be ignored.
+# Use -c because exec can ignore a preceding -a never.
 flags = ["-c", 'approval_policy="never"', "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=medium", "--disable", "multi_agent", "--disable", "multi_agent_v2"]
 builder = ["--sandbox", "workspace-write"]
 readonly = ["--sandbox", "read-only"]
@@ -31,10 +30,10 @@ interactive = ["agy", "-i", "{prompt}"]
 print = ["agy", "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json"]
 flags = ["--model", "gemini-4-neon-high", "--dangerously-skip-permissions"]
 readonly = ["--settings", '{"permissions":{"deny":["write_file(*)","command(*)","mcp(*)","execute_url(*)","download_url(*)"]}}']
-# The agy vote also inherits readonly, leaving web search available.
+# agy votes inherit readonly.
 vote = ["agy", "--mode", "plan", "-p", "{prompt}"]
 
-# Pi votes only on public information. Sensitive tasks never use this command.
+# Pi votes on public data only.
 [profiles.pi]
 model = "Pi local"
 vote = ["pi", "--provider", "llama-server", "--model", "alfred", "--thinking", "medium", "--no-session", "--no-context-files", "--no-skills", "--no-mcp", "--no-extensions", "-e", "~/.pi/agent/npm/node_modules/pi-web-access/dist/index.js", "--tools", "web_search", "-p", "--"]
