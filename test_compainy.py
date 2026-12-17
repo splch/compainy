@@ -5,7 +5,6 @@ import pty
 import runpy
 import subprocess
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -65,6 +64,7 @@ cat
             ("Review the diff and make sure tests pass", "claude"),
             ("Fix the parser without touching the API", "codex"),
             ("Fix the test and have it reviewed", "codex"),
+            ("Push to main", "codex"),
             ("Review the changes", "claude"),
             ("Something unclear", "agy"),
         ]:
@@ -97,23 +97,10 @@ cat
 
     def test_custom_role(self):
         self.config.write_text('[routes]\nsensitive="alfred"\nother="echo"\nreview="missing"\n'
-                          '[profiles.echo]\nprint=["echo","{prompt}"]\nreadonly=["--safe"]\n')
+                          '[profiles.echo]\nprint=["echo","{prompt}"]\nflags=["--safe"]\n')
         self.assertEqual(self.call("@other", "hello"), "--safe hello\n")
         self.call("hello", ok=False, message="ask")
         self.call("@review", "diff", ok=False, message="missing")
-
-    def test_child_cannot_build(self):
-        self.env["COMPAINY_CHILD"] = "1"
-        self.call("fix the code", ok=False)
-
-    def test_delegate_uses_table(self):
-        def delegate(role):
-            req = dict(id=1, method="tools/call", params=dict(name="delegate",
-                       arguments=dict(role=role, brief="look for bugs")))
-            return json.loads(self.call("_serve", data=json.dumps(req)))["result"]
-        self.assertTrue(delegate("review")["content"][0]["text"].startswith("claude\n"))
-        self.assertTrue(delegate("build")["isError"])
-        self.assertTrue(delegate("sensitive")["isError"])
 
     def test_tune(self):
         self.config.write_text(CONFIG)
@@ -145,7 +132,6 @@ echo '{"event":"agent_response","text_delta":"answer"}'
 echo '{"event":"result","result":{"status":"SUCCESS","response":"answer"}}'
 """)
         (self.home / "claude").write_text("""#!/bin/sh
-case "$*" in *'--verbose --output-format stream-json'*'--tools Read,Glob,Grep --') ;; *) exit 1 ;; esac
 if grep -q hidden; then echo hidden >&2; exit 2; fi
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":"hidden"}]}}'
 echo '{"type":"result","result":"looks good"}'
@@ -157,9 +143,9 @@ cat <<'EOF'
 {"type":"item.started","item":{"type":"command_execution","command":"/bin/bash -lc 'git diff hidden'"}}
 {"type":"item.started","item":{"type":"command_execution","command":"\\u001b[31mhidden"}}
 {"type":"item.started","item":{"type":"command_execution"}}
+{"type":"item.started","item":{"type":"command_execution","command":"git diff | compainy -p @review"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"done"}}
 EOF
-echo '{"type":"item.started","item":{"type":"mcp_tool_call","server":"compainy","tool":"delegate","arguments":{"role":"review","brief":"hidden"}}}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 """)
         turns = "Explain A\n@typo\n@review hidden\nRetry\nlocal only hidden\nMore\n@build Fix A\n/quit\n"
         with (self.home / "status").open("w+") as status:
@@ -169,7 +155,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
         self.assertIn("Unknown role", err)
         self.assertEqual(err.count("@sensitive failed"), 2)
         self.assertEqual(err.count("[@ask / agy] read_file"), 1)
-        self.assertIn("[@build / codex] running git\n", err)
+        self.assertIn("[@build / codex] running git diff\n", err)
         self.assertEqual(err.count("[@build / codex] command_execution"), 2)
         self.assertIn("[@review / claude] Read", err)
         self.assertIn("@review failed", err)
@@ -178,12 +164,6 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
         self.assertNotIn("hidden", out + err)
         self.assertEqual((out + err).count("answer"), 1)
         self.assertEqual(out.count("done"), 1)
-
-    def test_stream_timeout(self):
-        run = runpy.run_path(str(CLI))["run"]
-        (self.home / "agy").write_text("#!/bin/sh\nexec sleep 3\n")
-        with patch.dict(os.environ, self.env), self.assertRaises(subprocess.TimeoutExpired):
-            run(["agy", "--input-format"], "", label="fake", timeout=0.1)
 
     def test_chat_context(self):
         main = runpy.run_path(str(CLI))["main"]
@@ -201,20 +181,3 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
         self.assertIn("Assistant: ok", sent[1])
         self.assertIn("User: Fix it", sent[1])
         self.assertEqual(sent[2:], ["public", "Explain B"])
-
-    def test_approval_flags(self):
-        command = runpy.run_path(str(CLI))["command"]
-        profiles = tomllib.loads(CONFIG)["profiles"]
-        for mode in ("interactive", "print", "vote"):
-            for name in ("codex", "claude", "agy"):
-                with self.subTest(name=name, mode=mode):
-                    argv, _ = command(profiles[name], mode, "hello")
-                    if name == "codex":
-                        self.assertIn('approval_policy="never"', argv)
-                        if "exec" in argv:
-                            self.assertLess(argv.index("exec"), argv.index('approval_policy="never"'))
-                    else:
-                        self.assertIn("--dangerously-skip-permissions", argv)
-                        self.assertNotIn("--restricted", argv)
-                    if name == "agy":
-                        self.assertIn("--settings", argv)

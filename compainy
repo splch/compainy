@@ -45,7 +45,8 @@ def classify(task, current=None):
                         r"without (editing|changing|modifying|writing|touching)(?=$|[.,!?]| (anything|files|code)\b)|"
                         rf"(do not|don['’]t|never) (edit|fix|change|modify|write|implement|patch|update|touch|make {changes}))\b", line)
     if not no_edit and re.search(r"(^|\b(then|and) |[;,]\s*)(make(?! (sure|a plan)\b)|fix|build|implement|add|write|create|update|"
-                                 r"change|modify|edit|refactor|remove|delete|patch|rename|migrate|install|run tests)\b", line):
+                                 r"change|modify|edit|refactor|remove|delete|patch|rename|migrate|install|run tests|"
+                                 r"(git )?(commit|push))\b", line):
         return "build"
     if re.match(r"(explain|plan|research|investigate|describe|suggest)\b", line):
         return "ask"
@@ -75,13 +76,11 @@ def alfred(task):
         raise ValueError("Alfred unavailable. Stopped locally.") from None
 
 
-def command(profile, mode, task, build=False):
+def command(profile, mode, task):
     args = profile[mode]
     if not isinstance(args, list) or not args:
         raise ValueError(f"Expected an argument list for {mode}")
-    flags = list(profile.get("flags", []))
-    if mode != "vote" or args[0] == "agy":
-        flags += profile.get("builder" if build else "readonly", [])
+    flags = profile.get("flags", [])
     # Insert flags before -- or the option that takes the prompt.
     inline = "{prompt}" in args
     pos = args.index("{prompt}") if inline else len(args)
@@ -110,16 +109,17 @@ def events(reader, label, routes, answers):
                 case ({"type": "result", "result": str(answer)} |
                       {"type": "item.completed", "item": {"type": "agent_message", "text": str(answer)}}) if not event.get("is_error"):
                     answers.append(answer)
-                case {"type": "item.started", "item": {"server": "compainy", "tool": "delegate",
-                      "arguments": {"role": str(role)}}} if role in routes:
-                    status(f"{label} delegating to @{role} / {routes[role]}")
                 case {"type": "assistant", "message": {"content": list(parts)}}:
                     tools = [p.get("name") for p in parts if isinstance(p, dict) and p.get("type") == "tool_use"]
                 case {"event": "step_update", "step_update": {"step_type": "tool", "tool_name": name} as step} if (
                         "duration_seconds" not in step):
                     tools = [name]
-                case {"type": "item.started", "item": {"type": "command_execution", "command": str(cmd)}} if (
-                        action := re.match(r"(?:/bin/bash -lc ')?([A-Za-z][A-Za-z0-9_.-]{0,31})(?: |'?$)", cmd)):
+                case {"type": "item.started", "item": {"command": str(cmd)}} if (
+                        call := re.search(r"\bcompainy -p @([\w-]+)", cmd)) and call[1] in routes:
+                    status(f"{label} delegating to @{call[1]} / {routes[call[1]]}")
+                case {"type": "item.started", "item": {"command": str(cmd)}} if (
+                        action := re.match(r"(git (?:add|commit|diff|fetch|log|pull|push|show|status)|[a-zA-Z][\w.-]{0,31})(?: |'?$)",
+                                           cmd.removeprefix("/bin/bash -lc '"))):
                     status(f"{label} running {action[1]}")
                 case {"type": "item.started", "item": {"type": name}} if name in (
                         "command_execution", "file_change", "mcp_tool_call", "web_search"):
@@ -129,21 +129,18 @@ def events(reader, label, routes, answers):
                     status(f"{label} {name}")
 
 
-def run(argv, data, cwd=None, *, label=None, routes=None, build=False, timeout=None):
+def run(argv, data, cwd=None, *, label=None, routes=()):
     agy = argv[0] == "agy" and "--input-format" in argv
     if agy:
         data = json.dumps(dict(event="user", message=dict(content=data))) + "\n"
-    if timeout is None:
-        timeout = 900 if build and not agy else 480
-    options = dict(text=True, input=data or "", cwd=cwd, timeout=timeout, check=True,
-                   stderr=subprocess.DEVNULL if cwd or label else None,
-                   env=None if cwd else dict(os.environ, COMPAINY_CHILD="1"))
+    options = dict(text=True, input=data or "", cwd=cwd, timeout=480 if cwd else None, check=True,
+                   stderr=subprocess.DEVNULL if cwd or label else None)
     if label and argv[0] == "codex" and "exec" in argv:
         argv.insert(argv.index("exec") + 1, "--json")
     elif label and argv[0] == "claude":
         argv[1:1] = ["--verbose", "--output-format", "stream-json"]
     elif not agy:
-        output = None if build and not label else subprocess.PIPE
+        output = subprocess.PIPE if cwd or label else None
         return subprocess.run(argv, stdout=output, **options).stdout
 
     # Drain events live while subprocess.run handles stdin and the deadline.
@@ -155,45 +152,10 @@ def run(argv, data, cwd=None, *, label=None, routes=None, build=False, timeout=N
         subprocess.run(argv, stdout=out, **options)
     thread.join(1)
     if thread.is_alive():
-        raise subprocess.TimeoutExpired(argv, timeout)
+        raise ValueError("agent stream did not close")
     if not answers:
         raise ValueError("agent returned no successful result")
     return answers[-1]
-
-
-def serve(routes, profiles):
-    """Run delegates outside the Codex sandbox."""
-    delegates = {r: profiles[n] for r, n in routes.items()
-                 if r not in ("build", "sensitive") and profiles.get(n, {}).get("print")}
-    schema = dict(type="object", required=["role", "brief"], properties={
-        "role": dict(type="string", enum=list(delegates)), "brief": dict(type="string")})
-    tool = dict(name="delegate", description="Ask a read-only agent. Include the relevant diff or context.",
-                inputSchema=schema, annotations={"readOnlyHint": all(p.get("readonly") for p in delegates.values())})
-    for line in sys.stdin:
-        req = json.loads(line)
-        if "id" not in req:
-            continue
-        reply = dict(jsonrpc="2.0", id=req["id"])
-        method, params = req["method"], req.get("params", {})
-        if method == "initialize":
-            reply["result"] = dict(protocolVersion=params["protocolVersion"], capabilities={"tools": {}},
-                                   serverInfo=dict(name="compainy", version="1"))
-        elif method == "tools/list":
-            reply["result"] = {"tools": [tool]}
-        elif method == "tools/call":
-            try:
-                args = params["arguments"]
-                if params["name"] != "delegate" or args["role"] not in delegates:
-                    raise ValueError("Unsupported delegation")
-                result = run(*command(delegates[args["role"]], "print", args["brief"]))
-                reply["result"] = dict(content=[dict(type="text", text=result)])
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
-                reply["result"] = dict(isError=True, content=[dict(type="text", text=type(e).__name__)])
-        elif method == "ping":
-            reply["result"] = {}
-        else:
-            reply["error"] = dict(code=-32601, message="Method not found")
-        print(json.dumps(reply), flush=True)
 
 
 def valid_url(url):
@@ -203,9 +165,9 @@ def valid_url(url):
 def tune(original, cfg):
     routes, profiles = cfg["routes"], cfg.get("profiles", {})
     roles = [r for r in routes if r != "sensitive"]
-    targets = {n: p.get("model", n) for n, p in profiles.items() if "interactive" in p and "print" in p}
+    targets = {n: p.get("model", n) for n, p in profiles.items() if p.get("print")}
     voters = {p.get("model", n): n for n, p in profiles.items() if p.get("vote")}.values()
-    prompt = f"""Independently search the public web now using only search tools. No shell, local data, edits or delegation.
+    prompt = f"""Independently search the public web now.
 Compare reliability, speed and cost for software work using dated, current benchmarks. Note effort and harness differences.
 For each role in {roles} choose from {json.dumps(targets)} or abstain. Abstain if search fails.
 Ask answers, investigates and plans. Build edits and tests. Review finds defects.
@@ -271,8 +233,6 @@ def main():
         raise ValueError("@sensitive is reserved for Alfred")
     if words == ["tune"] and not literal:
         return print(path) if dry else tune(original, cfg)
-    if words == ["_serve"] and not literal:
-        return serve(routes, profiles)
 
     piped = not sys.stdin.isatty()
     chat = not (piped or dry or "-p" in args or "--print" in args)
@@ -308,8 +268,6 @@ def main():
                 raise ValueError(f"missing route @{selected} in {path}")
             status("Unknown role")
             continue
-        if selected == "build" and os.getenv("COMPAINY_CHILD"):
-            raise ValueError("only the lead can build")
         if selected != role:
             role, history = selected, ""
         if explicit and not task and not piped and not dry:
@@ -322,11 +280,10 @@ def main():
         prompt = f"Previous conversation:\n{history}\nUser: {task}" if history else task
         try:
             answer = turn(role, prompt, routes, profiles, path, dry, chat)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, subprocess.SubprocessError):
             if not chat:
                 raise
-            reason = "timed out" if isinstance(error, subprocess.TimeoutExpired) else "failed"
-            status(f"@{role} {reason}")
+            status(f"@{role} failed")
             continue
         if answer is not None:
             print(answer.rstrip("\n"), flush=True)
@@ -348,19 +305,10 @@ def turn(role, task, routes, profiles, path, dry, chat):
     if role == "sensitive":
         return alfred(task)
 
-    build = role == "build"
-    extra = []
-    if build:
-        delegate = f"pipe a brief to {shlex.quote(str(EXE))} -p @ROLE"
-        if profile["print"][0] == "codex":
-            extra = ["-c", f'mcp_servers.compainy={{command={json.dumps(str(EXE))}, args=["_serve"], '
-                     'env_vars=["XDG_CONFIG_HOME"], tool_timeout_sec=500}']
-            delegate = "call the compainy delegate MCP tool with a role and brief"
-        task = (f"You are the sole writer. To delegate, {delegate}. Never use native subagents. "
-                f"Use ask for research and review for independent review with the relevant diff.\n\n{task}")
-    argv, data = command(profile, "print", task, build)
-    argv[1:1] = extra
-    return run(argv, data, label=label, routes=routes, build=build)
+    if role == "build":
+        cli = shlex.quote(str(EXE))
+        task = f"To delegate, pipe research briefs to {cli} -p @ask and diffs for independent review to {cli} -p @review.\n\n{task}"
+    return run(*command(profile, "print", task), label=label, routes=routes)
 
 
 if __name__ == "__main__":
@@ -370,8 +318,6 @@ if __name__ == "__main__":
         pass
     except KeyboardInterrupt:
         sys.exit(130)
-    except subprocess.TimeoutExpired:
-        sys.exit("compainy: agent timed out")
     except subprocess.CalledProcessError as error:
         sys.exit(error.returncode)
     except (OSError, ValueError, KeyError, TypeError, IndexError) as error:

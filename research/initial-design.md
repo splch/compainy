@@ -1,6 +1,6 @@
 # Initial design · 16 December 2026
 
-Historical proposal summary. See [current design](../DESIGN.md) for implemented behavior.
+Historical proposal summary. See [current design](../README.md) for implemented behavior.
 
 Use one Python launcher and TOML table. Route explicit roles directly and classify short instructions locally. Exclude diffs and history. Preview the selection, allow overrides and report blocked routes. Keep the table stable during a session.
 

@@ -1,57 +1,32 @@
 # Compainy
 
-Compainy routes tasks to agent CLIs. Preview routes offline with Python 3.11+ and `readline`.
+One Python 3.11+ command routes tasks to signed-in agent CLIs on `PATH`. Preview with `--dry-run`.
+
+**Bundled agents have full shell and network access without approval prompts.** This includes delegates and `tune` voters. Use trusted inputs and projects. Agents can change files outside the repo, use credentials and push commits.
 
 ```sh
-./compainy --dry-run 'How would you fix this?'       # ask -> agy
-./compainy --dry-run 'Investigate and fix the test'  # build -> codex
-./compainy --dry-run @review 'Check the patch'       # review -> claude
+./compainy                                      # chat
+./compainy --dry-run 'Push to main'             # build -> codex
+./compainy -p @ask -- 'What does --dry-run do?' # agy
+git diff | ./compainy @review 'Find bugs'       # claude
 ```
 
-## Before running live
+A leading `@role` wins. Unclear tasks go to `@ask`. Chat keeps the role and the last 8,000 characters until you switch roles or type `/new`. Use `/quit` to exit. Builders can pipe briefs or diffs to `compainy -p @ask` or `compainy -p @review`.
 
-Install the CLI on `PATH` and sign in. **Bundled profiles skip approvals.** Codex uses `approval_policy="never"`. Claude and agy use `--dangerously-skip-permissions`. Check [their flags](compainy.toml) and use a trusted directory. Each CLI enforces its own restrictions.
+Use `-p`, `--print` or a pipe for one reply on stdout. Stdin follows the task. Activity goes to stderr.
 
-| Role | Default | Access |
-| --- | --- | --- |
-| `@ask` | agy | Answers, research and plans. Denies writes, commands, MCP, URL execution and downloads. |
-| `@build` | codex | Edits and tests with `workspace-write`. |
-| `@review` | claude | Checks work with Read, Glob and Grep. |
-| `@sensitive` | alfred | Local chat without tools, delegation or remote fallback. |
+## Private chat
 
-**Run `./compainy @sensitive` before typing private data.** This avoids shell history. Terminal scrollback remains. Other roles can send prompts, stdin and workspace context remotely. First-line routing can miss private content.
+Start `./compainy @sensitive` before entering private data. Automatic routing checks only the first line. Other roles can send prompts, stdin and workspace context remotely. Terminal scrollback remains.
 
-Use a trusted local server for model `alfred`. In `~/.pi/agent/models.json`, set `providers.llama-server.baseUrl` to `http://127.0.0.1:8090/v1` and `apiKey` to a key or environment variable name. The server controls logging and forwarding.
-
-## Chat or print
-
-```sh
-./compainy
-./compainy @build 'Fix the parser, test it and request independent review'
-./compainy -p @ask -- 'What does --dry-run do?'
-git diff --cached | ./compainy @review 'Find regressions'
-```
-
-A leading `@role` wins. Unclear tasks default to `ask`. Chat keeps the role unless a privacy cue selects Alfred. Switching roles or typing `/new` clears the last 8,000 characters of context. Use `/quit` to exit. Activity goes to stderr. Failed turns leave chat open.
-
-Use `-p`, `--print` or a pipe for one reply on stdout. Stdin follows the task and can start with `@role` when no task is given. Use `--` before literal options.
+Alfred runs locally without tools or remote fallback. In `~/.pi/agent/models.json`, set `providers.llama-server.baseUrl` to `http://127.0.0.1:8090/v1` and `apiKey` to a key or environment variable name. Use a trusted server.
 
 ## Configure
 
-`./compainy tune --dry-run` shows the active file. A user config replaces the bundled file. To copy it without overwriting existing settings, run
+`./compainy tune --dry-run` shows the active file. `${XDG_CONFIG_HOME:-$HOME/.config}/compainy/config.toml` replaces [the defaults](compainy.toml). Add `docs = "claude"` under `[routes]` to enable `@docs`.
 
-```sh
-dir="${XDG_CONFIG_HOME:-$HOME/.config}/compainy"
-mkdir -p "$dir"
-cp -n compainy.toml "$dir/config.toml"
-```
+Profiles use `print`, optional `vote` and shared `flags`. Move any old `builder` or `readonly` flags you want to keep into separate profiles. Print reads stdin unless an argument is `"{prompt}"`.
 
-Edit `[routes]`. Adding `docs = "claude"` enables `@docs`. Keep `sensitive = "alfred"`.
+`./compainy tune` asks each voting model to search the web from a temporary directory. It proposes route changes by cited majority of all invitees (at least two votes). Verify sources and the diff before answering `yes` to save. Alfred stays fixed.
 
-Each profile’s `print` command reads stdin unless an argument is `"{prompt}"`. Compainy adds `flags` and either `builder` or `readonly`. Supply restrictions yourself.
-
-`./compainy tune` asks each distinct model with a `vote` command to search the public web from a temporary directory. It shares role names and candidate IDs and model labels, including with Pi. Candidates need `interactive` and `print`.
-
-Changing a route requires two or more cited votes and a majority of all invitees. Check the reasons, sources and diff. Compainy checks URL syntax only. Only a terminal reply of `y` or `yes` saves the user config. Alfred stays fixed.
-
-See [delegation and design](DESIGN.md). Run offline tests with `python3 -B -m unittest`.
+[Initial vote](research/tune-2026-12-16/README.md) · Offline tests with `python3 -B -m unittest`

@@ -4,36 +4,24 @@ build     = "codex"
 review    = "claude"
 sensitive = "alfred"
 
-# print reads stdin unless {prompt} specifies an argument.
 [profiles.codex]
 model = "GPT-6.3 Astra medium"
-interactive = ["codex"]
 print = ["codex", "exec", "--skip-git-repo-check"]
-# Use -c because exec can ignore a preceding -a never.
-flags = ["-c", 'approval_policy="never"', "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=medium", "--disable", "multi_agent", "--disable", "multi_agent_v2"]
-builder = ["--sandbox", "workspace-write"]
-readonly = ["--sandbox", "read-only"]
-vote = ["codex", "--search", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "--disable", "shell_tool", "--"]
+vote = ["codex", "--search", "exec", "--skip-git-repo-check", "--ephemeral", "--"]
+flags = ["--dangerously-bypass-approvals-and-sandbox", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=medium"]
 
 [profiles.claude]
 model = "Claude Opus 5.5 high"
-interactive = ["claude"]
 print = ["claude", "-p", "--no-session-persistence"]
-flags = ["--model", "claude-opus-5-5", "--effort", "high", "--disable-slash-commands", "--dangerously-skip-permissions"]
-builder = ["--disallowedTools", "Agent,Task", "--"]
-readonly = ["--strict-mcp-config", "--tools", "Read,Glob,Grep", "--"]
-vote = ["claude", "-p", "--no-session-persistence", "--strict-mcp-config", "--tools", "WebSearch,WebFetch", "--"]
+vote = ["claude", "-p", "--no-session-persistence", "--"]
+flags = ["--model", "claude-opus-5-5", "--effort", "high", "--dangerously-skip-permissions"]
 
 [profiles.agy]
 model = "Gemini 4 Neon high"
-interactive = ["agy", "-i", "{prompt}"]
-print = ["agy", "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json"]
+print = ["agy", "--input-format", "stream-json", "--output-format", "stream-json"]
+vote = ["agy", "-p", "{prompt}"]
 flags = ["--model", "gemini-4-neon-high", "--dangerously-skip-permissions"]
-readonly = ["--settings", '{"permissions":{"deny":["write_file(*)","command(*)","mcp(*)","execute_url(*)","download_url(*)"]}}']
-# agy votes inherit readonly.
-vote = ["agy", "--mode", "plan", "-p", "{prompt}"]
 
-# Pi votes on public data only.
 [profiles.pi]
 model = "Pi local"
-vote = ["pi", "--provider", "llama-server", "--model", "alfred", "--thinking", "medium", "--no-session", "--no-context-files", "--no-skills", "--no-mcp", "--no-extensions", "-e", "~/.pi/agent/npm/node_modules/pi-web-access/dist/index.js", "--tools", "web_search", "-p", "--"]
+vote = ["pi", "--provider", "llama-server", "--model", "alfred", "--thinking", "medium", "--no-session", "-p", "--"]
