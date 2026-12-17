@@ -6,6 +6,7 @@ import runpy
 import signal
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -13,6 +14,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parent
 CLI = ROOT / "compainy"
 CONFIG = (ROOT / "compainy.toml").read_text()
+CLAUDE_ONLY = CONFIG.replace('["claude", "codex"]', '"claude"')
 AGENTS = ("claude", "codex", "agy", "pi")
 
 
@@ -23,19 +25,20 @@ class Compainy(unittest.TestCase):
         self.env = dict(HOME=home, XDG_CONFIG_HOME=home, PATH=f"{home}:/usr/bin:/bin")
         self.config = self.home / "compainy/config.toml"
         self.config.parent.mkdir()
-        for name in AGENTS:
-            cli = self.home / name
-            cli.write_text("""#!/bin/sh
-if [ "${0##*/}" = agy ]; then
-  grep -q '"event": "user"' || exit 1
-  echo '{"event":"result","result":{"status":"SUCCESS","response":"agy"}}'
-  exit
-fi
-echo "${0##*/}"
+        for name in ("claude", "codex", "pi"):
+            self.stub(name, """echo "${0##*/}"
 printf '%s\\n' "$@"
 cat
 """)
-            cli.chmod(0o755)
+        self.stub("agy", """grep -q '"event": "user"' || exit 1
+echo '{"event":"result","result":{"status":"SUCCESS","response":"agy"}}'
+""")
+
+    def stub(self, name, script):
+        cli = self.home / name
+        cli.write_text("#!/bin/sh\n" + script)
+        cli.chmod(0o755)
+        return cli
 
     def call(self, *args, data="", tty=None, ok=True, message=None, stderr=subprocess.PIPE):
         stdin = None
@@ -70,9 +73,7 @@ print = ["echo", "writer", "{prompt}"]
 [profiles.reader]
 print = ["echo", "reader", "{prompt}"]
 """)
-        chooser = self.home / "choose"
-        chooser.write_text('#!/bin/sh\ncat > "$HOME/request"\necho "$PICK"\n')
-        chooser.chmod(0o755)
+        chooser = self.stub("choose", 'cat > "$HOME/request"\necho "$PICK"\n')
         task = "Build this"
         self.env["PICK"] = "**@critic**"
         self.assertEqual(self.call("-p", task), "reader Build this\n")
@@ -125,17 +126,17 @@ print = ["echo", "reader", "{prompt}"]
         for name in AGENTS:
             ask = vote if name in ("codex", "agy") else dict(vote, sources=[])
             ballot = json.dumps(dict(ask=ask, sensitive=vote))
-            (self.home / name).write_text(f"#!/bin/sh\necho '```json\n{ballot}\n```'\n")
+            self.stub(name, f"echo '```json\n{ballot}\n```'\n")
         self.assertIn("No majority", self.call("tune"))
         (self.home / "pi").write_bytes((self.home / "agy").read_bytes())
         diff = self.call("tune", data="yes\n")
-        self.assertIn('+ask       = "claude"', diff)
+        self.assertIn('+ask       = ["claude", "agy"]', diff)
         self.assertNotIn("+sensitive", diff)
         self.assertEqual(self.config.read_text(), CONFIG)
         self.call("tune", tty="n\n")
         self.assertEqual(self.config.read_text(), CONFIG)
         self.call("tune", tty="y\n")
-        self.assertEqual(self.config.read_text(), CONFIG.replace('ask       = "agy"', 'ask       = "claude"'))
+        self.assertEqual(self.config.read_text(), CONFIG.replace('["agy", "claude"]', '["claude", "agy"]'))
 
     def transcript(self, turns):
         path = self.home / "status"
@@ -144,9 +145,9 @@ print = ["echo", "reader", "{prompt}"]
         return out, path.read_text()
 
     def test_live_activity(self):
+        self.config.write_text(CLAUDE_ONLY)
         # The fake can only succeed if the tool reaches stderr before it finishes.
-        (self.home / "agy").write_text("""#!/bin/sh
-grep -q '"event": "user"' || exit 1
+        self.stub("agy", """grep -q '"event": "user"' || exit 1
 echo '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"read_file"}}'
 for i in $(seq 100); do grep -q read_file status && break; sleep .02; done
 grep -q read_file status || exit 1
@@ -154,14 +155,12 @@ echo '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"read
 echo '{"event":"agent_response","text_delta":"answer"}'
 echo '{"event":"result","result":{"status":"SUCCESS","response":"answer"}}'
 """)
-        (self.home / "claude").write_text("""#!/bin/sh
-if grep -q hidden; then echo "not logged in" >&2; exit 2; fi
+        self.stub("claude", """if grep -q hidden; then echo "not logged in" >&2; exit 2; fi
 echo hidden >&2
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":"hidden"}]}}'
 echo '{"type":"result","result":"looks good"}'
 """)
-        (self.home / "codex").write_text("""#!/bin/sh
-case "$*" in *'exec '*'--json'*) ;; *) exit 1 ;; esac
+        self.stub("codex", """case "$*" in *'exec '*'--json'*) ;; *) exit 1 ;; esac
 cat >/dev/null
 cat <<'EOF'
 {"type":"item.started","item":{"type":"command_execution","command":"/bin/bash -lc 'git diff hidden'"}}
@@ -246,9 +245,9 @@ EOF
         self.assertEqual(sent[2:], ["public", "Explain B"])
 
     def test_error_surfacing(self):
+        self.config.write_text(CLAUDE_ONLY)
         (self.home / "codex").unlink()
-        (self.home / "claude").write_text("""#!/bin/sh
-input=$(cat)
+        self.stub("claude", """input=$(cat)
 case "$input" in
   *auth*) printf '\\033[31mNot logged in\\033[0m\\n' >&2; exit 2 ;;
   *) exit 3 ;;
@@ -265,8 +264,7 @@ esac
 
     def test_cancel_kills_process_group(self):
         # Once the task arrives, interrupt Compainy with a child still running.
-        (self.home / "codex").write_text("""#!/bin/sh
-cat >/dev/null
+        self.stub("codex", """cat >/dev/null
 trap 'wait; exit' TERM
 sleep 10 &
 echo $! > child.pid
@@ -280,8 +278,8 @@ wait
 
     def test_recursion_guard(self):
         ran = self.home / "ran"
-        (self.home / "codex").write_text('#!/bin/sh\necho "DEPTH=$COMPAINY_DEPTH"\ncat\n')
-        (self.home / "agy").write_text(f'#!/bin/sh\ntouch {ran}\nexit 1\n')
+        self.stub("codex", 'echo "DEPTH=$COMPAINY_DEPTH"\ncat\n')
+        self.stub("agy", f'touch {ran}\nexit 1\n')
         top = self.call("-p", "@build", "work")
         self.assertIn("DEPTH=1", top)
         self.assertIn("To delegate,", top)
@@ -317,3 +315,115 @@ wait
         self.assertNotIn("private", sent[4])
         self.assertNotIn("Previous conversation:", sent[4])
         self.assertTrue(sent[4].endswith("\n\nExplain this"))
+
+    def test_permissions_and_fallback(self):
+        self.assertIn("--dangerously-bypass", self.call("@build", "work"))
+        review = self.call("@review", "work")
+        self.assertIn("--permission-mode\nplan", review)
+        self.assertIn("--no-session-persistence", review)
+        self.assertNotIn("dangerously", review)
+        self.stub("claude", "echo partial; exit 2\n")
+        result = self.call("@review", "work", message="trying codex")
+        self.assertNotIn("partial", result)
+        self.assertIn("sandbox_mode=read-only", result)
+        self.assertNotIn("dangerously", result)
+        self.stub("codex", "sleep 5\n")
+        self.config.write_text(CONFIG.replace("delegate_timeout = 480", "delegate_timeout = 0.1"))
+        self.env["COMPAINY_DEPTH"] = "1"
+        self.call("@build", "slow", ok=False, message="timed out, trying claude")
+
+    def test_rules(self):
+        secret = "sk-" + "a" * 30
+        for data in ("diff --git a/file b/file", "@@ -1,2 +2,3 @@"):
+            self.assertIn("review -> claude", self.call("--dry-run", data=data))
+            self.assertIn("sensitive -> alfred", self.call("--dry-run", "@build", data=data + "\n" + secret))
+        agents, _, prompts = self.chat(["@build", secret, "more", "@ask ok"], ["public"], ["private", "local"])
+        self.assertEqual(agents, ["agy"])
+        self.assertEqual(prompts[0], secret)
+        self.assertIn("private", prompts[1])
+        self.config.write_text(CONFIG.replace('sensitive = "alfred"', 'sensitive = ["alfred", "agy"]'))
+        self.call("@ask", "public", ok=False, message="requires a local profile")
+
+    def test_router_and_resume(self):
+        calls = []
+
+        def worker(profile, task, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 3:
+                raise ValueError("expired")
+            kwargs["meta"]["session"] = "abc"
+            return "ok"
+
+        choice = json.dumps(dict(role="continue", effort="low", confidence=0.9))
+        override = json.dumps(dict(role="ask", effort="high", confidence=0.1))
+        agents, sent, _ = self.chat(["@build first", "second", "third", "/new", "fourth", "@review"],
+                                    worker, [choice, choice, override])
+        self.assertEqual(agents, ["codex"] * 4 + ["claude"])
+        self.assertEqual([c["session"] for c in calls], [None, "abc", "abc", None, None])
+        self.assertEqual(calls[1]["effort"], "low")
+        self.assertEqual(sent[1:3], ["second", "third"])
+        self.assertIn("User: second", sent[3])
+        self.assertEqual(sent[-1], "fourth")
+        agents, _, _ = self.chat(["question"], ["ok"], [ConnectionRefusedError()])
+        self.assertEqual(agents, ["agy"])
+
+    def test_native_session_and_telemetry(self):
+        self.config.write_text(CONFIG.replace("telemetry = false", "telemetry = true"))
+        self.stub("claude", """echo "$@" >> args
+cat >> prompts
+echo '{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"reply"}}}'
+echo '{"type":"result","session_id":"sid","result":"reply","usage":{"input_tokens":3,"output_tokens":5},"total_cost_usd":0.1}'
+""")
+        out, _ = self.transcript("@review original\n@review followup\n/new\n@review reset\n/quit\n")
+        self.assertEqual(out.count("reply"), 3)
+        self.assertEqual((self.home / "prompts").read_text(), "originalfollowupreset")
+        args = (self.home / "args").read_text()
+        self.assertEqual(args.count("--resume sid"), 1)
+        self.assertNotIn("--no-session-persistence", args)
+        self.assertEqual(self.call("@review", "once"), "reply\n")
+        path = self.home / ".local/state/compainy/events.jsonl"
+        log = path.read_text()
+        self.assertNotRegex(log, "original|reply|sid|followup|once")
+        self.assertTrue(json.loads(log.splitlines()[1])["resumed"])
+        path.write_text('null\n{"role":"ask","profile":"agy"}\n' + log + '{"partial"')
+        self.assertIn("32 tokens, $0.4000", self.call("stats"))
+
+    def test_parallel_and_project(self):
+        (self.home / ".compainy.toml").write_text("""
+writers = ["review"]
+[routes]
+review = "agy"
+[instructions]
+review = "Project guidance"
+""")
+        result = self.call("@review+", "compare")
+        for agent in ("claude", "codex"):
+            self.assertIn(f"[@review / {agent}]", result)
+        self.assertEqual(result.count("Project guidance"), 2)
+        self.assertNotIn("dangerously", result)
+        self.assertIn("No events", self.call("stats"))
+
+    def test_doctor(self):
+        self.config.write_text('[routes]\nask="one"\n[profiles.one]\nprint=["agy"]')
+        self.assertIn("one OK", self.call("doctor"))
+        (self.home / "agy").unlink()
+        self.call("doctor", ok=False, message="Missing executable")
+
+    def test_cancel_parallel(self):
+        self.stub("claude", 'while ! test -f ready; do sleep .01; done\nkill -INT "$PPID"\nsleep 10\n')
+        self.stub("codex", 'touch ready\nsleep 10\n')
+        out = self.call(tty="@review+ slow\n@ask recovered\n/quit\n", message="@review canceled")
+        self.assertIn("agy", out)
+
+    def test_vote_and_effort_flags(self):
+        command = runpy.run_path(str(CLI))["command"]
+        profiles = tomllib.loads(CONFIG)["profiles"]
+        for name in AGENTS:
+            profile = profiles[name]
+            argv, _ = command(profile, "vote", "survey", [], write=True)
+            self.assertNotIn("dangerously", " ".join(argv))
+            self.assertIn(profile["read_flags"][0], argv)
+        argv, stdin = command(profiles["codex"], "resume", "next", [], effort="low", session="sid")
+        self.assertIn("model_reasoning_effort=low", argv)
+        self.assertIn("sid", argv)
+        self.assertEqual(stdin, "next")

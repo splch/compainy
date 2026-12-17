@@ -1,36 +1,47 @@
 # Compainy
 
-Compainy routes requests to signed-in agent CLIs on `PATH`. Requires Python 3.11+.
+Compainy routes tasks to signed-in agent CLIs on `PATH`. Requires Python 3.11+.
 
-**Bundled CLIs, delegates and `tune` voters have shell and network access without approval.** Use trusted inputs and projects.
+**By default, `@build` can run commands and write files without approval.** Use trusted projects and inputs. Other roles and benchmark voters rely on each CLI’s planning or restricted mode.
 
 ```sh
 ./compainy                                      # chat
-./compainy --dry-run 'Push to main'             # run only the router
-./compainy -p @ask -- 'What does --dry-run do?' # one reply, skip routing
-git diff | ./compainy @review 'Find bugs'
+./compainy --dry-run 'Push to main'             # route without running a worker
+./compainy -p @ask -- 'What does --dry-run do?' # ask once, skip the router
+git diff | ./compainy                           # review a diff
+git diff | ./compainy @review+                  # compare Claude and Codex
+./compainy doctor                               # check config, binaries and Alfred
 ```
 
-Try “write a plan”, “build this”, then “review the changes”. Local Alfred chooses a role each turn. Agents share up to 8,000 characters of history. Use `@role` inline or alone to choose the next agent. `Ctrl-C` cancels, `/new` resets and `/quit` exits.
+Local Alfred picks a role and reasoning effort. Chat asks you to confirm uncertain choices. Type `@role` alone or before a task to override the choice. Use `-p`, `--print` or a pipe for one reply on stdout. Activity goes to stderr. The router sees stdin only when you omit the task.
 
-For SSH, run Compainy inside `shpool` (`simple` restore mode). Reattaching shows the latest reply or the running request’s status without repeating the work. `/last` replays it in any chat. Replay stays in memory, skips private replies and clears on `/new` or exit.
+Chat resumes the same agent’s session when possible. Role changes and failed resumes use up to 8,000 characters of shared history. Agents may save sessions on disk.
 
-`-p`, `--print` and pipes give one reply on stdout. Activity goes to stderr. The router sees stdin only when you omit the task.
+- `Ctrl-C` cancels, `/new` resets and `/quit` exits.
+- `/last` replays the latest public reply or status. Replay stays in memory and clears on reset or exit. Over SSH, reattaching to `shpool` in `simple` restore mode replays automatically.
 
-## Alfred and privacy
+## Privacy
 
-**Start `./compainy @sensitive` before entering private data.** Other roles can send data remotely. Private chat stays local until you switch roles or reset. Entering or leaving it clears history but leaves terminal scrollback.
+**Start `./compainy @sensitive` before entering private data.** This role stays local until you switch roles or reset. Entering or leaving private chat clears history. Terminal scrollback remains.
 
-The default router and private chat use Alfred without tools or remote fallback. In `~/.pi/agent/models.json`, set `providers.llama-server.baseUrl` to `http://127.0.0.1:8090/v1` and `apiKey` to a key or environment variable name.
+Rules scan the task and stdin for common API keys and private key headers. Matches override explicit roles. Detection is incomplete. Every profile on a private route must be local.
 
-## Configure
+Configure Alfred in `~/.pi/agent/models.json`. Set `providers.llama-server.baseUrl` to `http://127.0.0.1:8090/v1` and `apiKey` to a key or environment variable name. If Alfred is unreachable, untagged requests fall back to `@ask`, which can send them remotely. Remove `router.fallback` to stop instead. Private requests never use this fallback.
 
-`${XDG_CONFIG_HOME:-$HOME/.config}/compainy/config.toml` replaces [the defaults](compainy.toml). `./compainy tune --dry-run` shows the active file.
+## Configuration
 
-- `[router]` selects a profile and prompt. `[intents]` describes roles. `[routes]` maps them to profiles. `[instructions]` guides top-level requests.
-- `history_chars` limits shared history. `max_depth` limits delegation. Roles in `private` require a `local` provider.
-- CLI profiles share `flags` across `print` and `vote`. `print` reads stdin unless you specify `"{prompt}"`. `stream` adds chat flags. `json_input` enables agy's stream protocol.
+`./compainy tune --dry-run` shows the active file. A user config at `${XDG_CONFIG_HOME:-$HOME/.config}/compainy/config.toml` replaces [the defaults](compainy.toml).
 
-`./compainy tune` proposes route changes based on [benchmark votes](research/tune-2026-12-16/README.md). A majority (at least two voters) must agree and cite sources. Review the diff before approving. Private roles stay fixed.
+- `[router]` sets the profile and prompt. `[intents]` describes roles. `[instructions]` guides top-level tasks. The nearest `.compainy.toml` up to the Git root can override only intents and instructions. Review unfamiliar project prompts.
+- `[routes]` maps each role to one profile or an ordered list. Failures try the next profile, which can repeat partial work. Append `+` to run all profiles concurrently. Avoid concurrent writers on the same files.
+- Roles in `writers` use `write_flags`. Other roles and all votes use `read_flags`. Keep permissions out of shared `flags`.
+- `print` reads stdin unless given `"{prompt}"`. `stream` adds output flags for chat and telemetry. `json_input` enables agy’s stream protocol.
+- `history_chars` limits shared history. `max_depth` limits delegation. Profile `timeout` overrides `timeout` or `delegate_timeout` in seconds.
+
+## Maintenance
+
+`./compainy tune` proposes changes when a majority of [benchmark voters](research/tune-2026-12-16/README.md) agree and cite sources. At least two votes are required. Review the diff before approving. Private roles stay fixed.
+
+Enable `telemetry = true` for per-attempt logs in `${XDG_STATE_HOME:-$HOME/.local/state}/compainy/events.jsonl`. Logs exclude prompts, replies and session IDs. `./compainy stats` shows failures, latency, explicit role selections and provider-reported usage. Token and cost totals may be incomplete.
 
 Run offline tests with `python3 -B -m unittest`.

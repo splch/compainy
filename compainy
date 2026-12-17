@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """compainy [-p | --print] [--dry-run] [@role] [task ...]
-compainy tune
+compainy tune | stats | doctor
 
 @role skips routing. /last replays. /new resets. /quit exits.
 -p prints once. --dry-run skips the worker. -- ends options."""
@@ -14,16 +14,21 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from threading import Thread
 from urllib.parse import urlsplit
 
 EXE = Path(__file__).resolve()
 CONFIG = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "compainy/config.toml"
+LOG = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state") / "compainy/events.jsonl"
+FAILURES = (OSError, ValueError, subprocess.SubprocessError)
+EFFORTS = ["low", "medium", "high"]
 
 
 def status(message):
@@ -34,25 +39,47 @@ def intents(cfg, exclude=()):
     return {r: cfg.get("intents", {}).get(r, r) for r in cfg["routes"] if r not in exclude}
 
 
-def classify(cfg, current, history, task):
+def chain(value):
+    return list(dict.fromkeys(value)) if isinstance(value, list) else [value]
+
+
+def classify(cfg, current, history, task, chat):
     router = cfg.get("router", {})
     profile = cfg.get("profiles", {}).get(router.get("profile"))
     if not profile or not router.get("prompt"):
         raise ValueError("Configure router.profile and router.prompt or specify @role")
     context = dict(roles=intents(cfg), previous_role=current, history="".join(history), request=task)
     prompt = router["prompt"] + "\n" + json.dumps(context, ensure_ascii=False)
-    return query(profile, prompt).strip().strip("*`").removeprefix("@")
+    props = dict(role=dict(type="string", enum=list(cfg["routes"]) + (["continue"] if current else [])),
+                 effort=dict(type="string", enum=EFFORTS), confidence=dict(type="number", minimum=0, maximum=1))
+    schema = dict(type="object", properties=props, required=list(props), additionalProperties=False)
+    try:
+        raw = local(profile, prompt, schema) if profile.get("local") else query(profile, prompt)
+    except ConnectionError:
+        if not router.get("fallback"):
+            raise
+        status(f"Router unavailable, using @{router['fallback']}")
+        return router["fallback"], None
+    decision = json.loads(raw) if raw.lstrip().startswith("{") else dict(role=raw.strip().strip("*`").removeprefix("@"))
+    role = decision.get("role")
+    if role == "continue":
+        role = current
+    if role not in cfg["routes"]:
+        raise ValueError("Unknown role returned by router")
+    if chat and decision.get("confidence", 1) < router.get("min_confidence", 0):
+        role = input(f"Use @{role}? Enter to accept or type another role › ").strip().lstrip("@") or role
+    effort = decision.get("effort")
+    return role, effort if effort in EFFORTS else None
 
 
 def query(profile, prompt, mode="print"):
-    if mode == "print" and profile.get("local"):
-        return local(profile, prompt)
     with tempfile.TemporaryDirectory() as cwd:
         return run(profile, prompt, mode=mode, cwd=cwd)
 
 
-def local(profile, task):
+def local(profile, task, schema=None):
     # No proxy, redirects, plugins, tool calls or remote fallback.
+    unavailable = f"{profile['local']} unavailable. Stopped locally."
     try:
         cfg = json.loads((Path.home() / ".pi/agent/models.json").read_bytes())
         server = cfg["providers"][profile["local"]]
@@ -60,26 +87,45 @@ def local(profile, task):
         if url.scheme != "http" or url.hostname != "127.0.0.1":
             raise ValueError
         key = os.getenv(server["apiKey"], server["apiKey"])
-        body = json.dumps(dict(model=profile["model"], messages=[dict(role="user", content=task)]))
+        body = dict(model=profile["model"], messages=[dict(role="user", content=task)])
+        if schema:
+            body["response_format"] = dict(type="json_schema", json_schema=dict(name="route", schema=schema))
         headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
-        with closing(http.client.HTTPConnection(url.hostname, url.port, timeout=300)) as conn:
-            conn.request("POST", url.path.rstrip("/") + "/chat/completions", body, headers)
+        with closing(http.client.HTTPConnection(url.hostname, url.port, timeout=profile.get("timeout", 300))) as conn:
+            path = url.path.rstrip("/")
+            if task is None:
+                conn.request("GET", path + "/models", headers=headers)
+            else:
+                conn.request("POST", path + "/chat/completions", json.dumps(body), headers)
             with conn.getresponse() as response:
+                if response.status >= 500:
+                    raise ConnectionError
                 if response.status != 200:
                     raise ValueError
-                answer = json.load(response)["choices"][0]["message"]["content"]
+                result = json.load(response)
+        if task is None:
+            return result["data"]
+        answer = result["choices"][0]["message"]["content"]
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError
         return answer
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, IndexError):
-        raise ValueError(f"{profile['local']} unavailable. Stopped locally.") from None
+    except (ConnectionError, TimeoutError, http.client.HTTPException):
+        raise ConnectionError(unavailable) from None
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        raise ValueError(unavailable) from None
 
 
-def command(profile, mode, task, extra):
+def command(profile, mode, task, extra, write=False, effort=None, session=None):
     args = profile.get(mode)
     if not isinstance(args, list) or not args:
         raise ValueError(f"Expected an argument list for {mode}")
     flags = extra + profile.get("flags", [])
+    flags += profile.get("write_flags" if write and mode != "vote" else "read_flags", [])
+    effort = effort or profile.get("default_effort")
+    if effort:
+        flags += [x.replace("{effort}", effort) for x in profile.get("effort", [])]
+    if session:
+        args = [session if x == "{session}" else x for x in args]
     # Insert flags before -- or the option that takes the prompt.
     inline = "{prompt}" in args
     pos = args.index("{prompt}") if inline else len(args)
@@ -89,43 +135,75 @@ def command(profile, mode, task, extra):
     if inline:
         argv[argv.index("{prompt}")] = task
         return argv, None
-    return (argv, task) if mode == "print" else (argv + [task], None)
+    return (argv, task) if mode != "vote" else (argv + [task], None)
 
 
-def events(reader, label, routes, answers):
+def json_rows(lines):
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def events(reader, label, routes, meta, live):
     with os.fdopen(reader, errors="replace") as lines:
-        for line in lines:
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            tools = []
+        for event in json_rows(lines):
+            for key in ("session_id", "thread_id", "conversation_id"):
+                if isinstance(event.get(key), str) and re.fullmatch(r"[\w][\w.-]*", event[key]):
+                    meta["session"] = event[key]
+            result = event.get("result")
+            info = result if isinstance(result, dict) else event
+            usage = info.get("usage")
+            if isinstance(usage, dict) and usage:
+                meta["tokens"] = usage.get("total_tokens") or sum(usage.get(k, 0) for k in ("input_tokens", "output_tokens"))
+            if "total_cost_usd" in info:
+                meta["cost_usd"] = info["total_cost_usd"]
+            if "duration_ms" in info:
+                meta["duration_ms"] = info["duration_ms"]
+            elif isinstance(info.get("duration_seconds"), (int, float)):
+                meta["duration_ms"] = round(info["duration_seconds"] * 1000)
             match event:
-                case {"event": "result", "result": {"status": "SUCCESS", "response": str(answer)}}:
-                    answers.append(answer)
-                case _ if not label:
-                    continue
-                case ({"type": "result", "result": str(answer)} |
+                case ({"event": "agent_response", "text_delta": str(delta)} |
+                      {"step_update": {"step_type": "agent_response", "text_delta": str(delta)}} |
+                      {"event": {"delta": {"type": "text_delta", "text": str(delta)}}}) if live and delta:
+                    print(delta, end="", flush=True)
+                    meta["stream_end"] = delta[-1]
+                case ({"event": "result", "result": {"status": "SUCCESS", "response": str(answer)}} |
+                      {"type": "result", "result": str(answer)} |
                       {"type": "item.completed", "item": {"type": "agent_message", "text": str(answer)}}) if not event.get("is_error"):
-                    answers.append(answer)
-                case {"type": "assistant", "message": {"content": list(parts)}}:
-                    tools = [p.get("name") for p in parts if isinstance(p, dict) and p.get("type") == "tool_use"]
-                case {"event": "step_update", "step_update": {"step_type": "tool", "tool_name": name} as step} if (
-                        "duration_seconds" not in step):
-                    tools = [name]
-                case {"type": "item.started", "item": {"command": str(cmd)}} if (
-                        call := re.search(r"\bcompainy -p @([\w-]+)", cmd)) and call[1] in routes:
-                    status(f"{label} delegating to @{call[1]} / {routes[call[1]]}")
-                case {"type": "item.started", "item": {"command": str(cmd)}} if (
-                        action := re.match(r"(git (?:add|commit|diff|fetch|log|pull|push|show|status)|[a-zA-Z][\w.-]{0,31})(?: |'?$)",
-                                           cmd.removeprefix("/bin/bash -lc '"))):
-                    status(f"{label} running {action[1]}")
-                case {"type": "item.started", "item": {"type": name}} if name in (
-                        "command_execution", "file_change", "mcp_tool_call", "web_search"):
-                    tools = [name]
-            for name in tools:
-                if isinstance(name, str) and re.fullmatch(r"[\w.-]{1,80}", name):
-                    status(f"{label} {name}")
+                    meta["answer"] = answer
+                case _ if label:
+                    activity(event, label, routes)
+
+
+def activity(event, label, routes):
+    match event:
+        case {"type": "assistant", "message": {"content": list(parts)}}:
+            tools = [p.get("name") for p in parts if isinstance(p, dict) and p.get("type") == "tool_use"]
+        case {"event": "step_update", "step_update": {"step_type": "tool", "tool_name": name} as step}:
+            if "duration_seconds" in step:
+                return
+            tools = [name]
+        case {"type": "item.started", "item": dict(item)}:
+            if isinstance(cmd := item.get("command"), str):
+                call = re.search(r"\bcompainy -p @([\w-]+)", cmd)
+                if call and routes.get(call[1]):
+                    return status(f"{label} delegating to @{call[1]} / {routes[call[1]][0]}")
+                action = re.match(r"(git (?:add|commit|diff|fetch|log|pull|push|show|status)|[a-zA-Z][\w.-]{0,31})(?: |'?$)",
+                                  cmd.removeprefix("/bin/bash -lc '"))
+                if action:
+                    return status(f"{label} running {action[1]}")
+            if item.get("type") not in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
+                return
+            tools = [item["type"]]
+        case _:
+            return
+    for name in tools:
+        if isinstance(name, str) and re.fullmatch(r"[\w.-]{1,80}", name):
+            status(f"{label} {name}")
 
 
 def error_detail(error):
@@ -136,20 +214,25 @@ def error_detail(error):
     return "timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error)
 
 
-def run(profile, task, *, mode="print", cwd=None, label=None, routes=()):
-    stream_flags = profile.get("stream", []) if label else []
-    argv, data = command(profile, mode, task, stream_flags)
-    json_input = mode == "print" and profile.get("json_input")
+def run(profile, task, *, mode="print", cwd=None, label=None, routes=(), timeout=480,
+        write=False, effort=None, session=None, meta=None, live=False, telemetry=False, active=None):
+    meta = {} if meta is None else meta
+    stream_flags = profile.get("stream", []) if label or telemetry else []
+    extra = stream_flags + (profile.get("ephemeral", []) if not label and mode != "vote" else [])
+    argv, data = command(profile, mode, task, extra, write, effort, session)
+    json_input = mode != "vote" and profile.get("json_input")
     if json_input:
         data = json.dumps(dict(event="user", message=dict(content=data))) + "\n"
 
-    capture = subprocess.PIPE if cwd or label else None
-
-    def execute(stdout):
-        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=stdout, stderr=capture,
+    def execute(stdout=subprocess.PIPE):
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=stdout, stderr=subprocess.PIPE,
                               text=True, cwd=cwd, start_new_session=True) as proc:
             try:
-                out, err = proc.communicate(data or "", timeout=480 if cwd else None)
+                if active is not None:
+                    active.add(proc.pid)
+                    if None in active:
+                        raise KeyboardInterrupt
+                out, err = proc.communicate(data or "", timeout=profile.get("timeout", timeout))
             except BaseException:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGTERM)
@@ -157,25 +240,32 @@ def run(profile, task, *, mode="print", cwd=None, label=None, routes=()):
                         proc.wait(1)
                     os.killpg(proc.pid, signal.SIGKILL)
                 raise
+            finally:
+                if active is not None:
+                    active.discard(proc.pid)
         if proc.returncode:
             raise subprocess.CalledProcessError(proc.returncode, argv, out, err)
         return out
 
     if not (json_input or stream_flags):
-        return execute(capture)
+        answer = execute()
+        if not answer.strip():
+            raise ValueError("agent returned no answer")
+        return answer
 
     reader, writer = os.pipe()
-    answers = deque(maxlen=1)
-    thread = Thread(target=events, args=(reader, label, routes, answers), daemon=True)
-    with os.fdopen(writer, "w") as out:
-        thread.start()
-        execute(out)
-    thread.join(1)
+    thread = Thread(target=events, args=(reader, label, routes, meta, live), daemon=True)
+    try:
+        with os.fdopen(writer, "w") as out:
+            thread.start()
+            execute(out)
+    finally:
+        thread.join(1)
     if thread.is_alive():
         raise ValueError("agent stream did not close")
-    if not answers:
+    if "answer" not in meta:
         raise ValueError("agent returned no successful result")
-    return answers[-1]
+    return meta.pop("answer")
 
 
 def valid_url(url):
@@ -198,7 +288,7 @@ Return only JSON keyed by role, each value {{"pick":"profile ID or abstain",
         try:
             raw = query(profiles[name], prompt, "vote")
             return json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
-        except (OSError, ValueError, subprocess.SubprocessError) as e:
+        except FAILURES as e:
             status(f"{name} abstained ({type(e).__name__})")
             return {}
 
@@ -212,14 +302,17 @@ Return only JSON keyed by role, each value {{"pick":"profile ID or abstain",
                             print(f"{name} · {role} → {pick}", json.dumps([why, *urls], ensure_ascii=False))
                             votes[role, pick] += 1
     majority = max(2, len(voters) // 2 + 1)
-    changes = {r: n for (r, n), count in votes.items() if count >= majority and n != routes[r]}
+    changes = {r: n for (r, n), count in votes.items() if count >= majority and n != chain(routes[r])[0]}
     if not changes:
         return print("No majority for a change.")
     # Edit only the route values, preserving comments and all other settings.
     updated = original
     for role, name in changes.items():
-        updated = re.sub(rf"(?m)^(\s*{re.escape(role)}\s*=\s*)[\"'][\w-]+[\"']",
-                         lambda m: m[1] + json.dumps(name), updated, count=1)
+        if isinstance(routes[role], list):
+            first, *rest = routes[role]
+            changes[role] = [name, *(first if n == name else n for n in rest)]
+        updated = re.sub(rf"(?m)^(\s*{re.escape(role)}\s*=\s*)(?:\[[^\]#\n]*\]|[\"'][\w-]+[\"'])",
+                         lambda m: m[1] + json.dumps(changes[role]), updated, count=1)
     if tomllib.loads(updated) != cfg | {"routes": routes | changes}:
         sys.exit("Cannot safely update this TOML layout.")
     print("".join(difflib.unified_diff(original.splitlines(True), updated.splitlines(True), "current", "proposed")))
@@ -250,6 +343,104 @@ def remember(history, task, answer, limit):
         size -= len(history.popleft())
 
 
+def record(cfg, meta, start, **fields):
+    if not cfg.get("telemetry"):
+        return
+    row = dict(ts=int(time.time()), ms=round((time.monotonic()-start)*1000), **fields)
+    for key in ("tokens", "cost_usd", "duration_ms"):
+        if isinstance(meta.get(key), (int, float)):
+            row[key] = meta[key]
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+    except OSError as error:
+        status(f"Cannot log usage: {error}")
+
+
+def stats():
+    totals = {}
+    with suppress(FileNotFoundError), LOG.open() as rows:
+        for row in json_rows(rows):
+            with suppress(KeyError):
+                counts = dict(turns=1, failed=not row["ok"], explicit=row["explicit"], ms=row["ms"],
+                              cost=row.get("cost_usd", 0), tokens=row.get("tokens", 0))
+                totals.setdefault((row["role"], row["profile"]), Counter()).update(counts)
+    if not totals:
+        return print("No events recorded. Enable telemetry in config.toml.")
+    for (role, name), c in totals.items():
+        n = c["turns"]
+        print(f"@{role} / {name}: {n} turns, {c['failed']/n:.0%} failed, {c['explicit']/n:.0%} explicit, "
+              f"{c['ms']/n:.0f} ms avg, {c['tokens']} tokens, ${c['cost']:.4f} reported")
+
+
+def doctor(cfg):
+    if router := cfg.get("router"):
+        if router.get("profile") not in cfg["profiles"] or not router.get("prompt"):
+            raise ValueError("Configure router.profile and router.prompt")
+    for rule in cfg.get("rules", []):
+        re.compile(rule["pattern"])
+        if rule["role"] not in cfg["routes"]:
+            raise ValueError(f"Unknown rule role: {rule['role']}")
+    for names in cfg["routes"].values():
+        for name in names:
+            if name not in cfg["profiles"]:
+                raise ValueError(f"Unknown profile {name}")
+    for name, profile in cfg["profiles"].items():
+        if profile.get("local"):
+            local(profile | {"timeout": 3}, None)
+        for mode in ("print", "vote", "resume"):
+            if mode in profile:
+                exe = profile[mode][0]
+                if not shutil.which(os.path.expanduser(exe)):
+                    raise ValueError(f"Missing executable: {exe}")
+        print(f"{name} OK")
+
+
+def project(cfg):
+    cwd = Path.cwd()
+    for directory in (cwd, *cwd.parents):
+        path = directory / ".compainy.toml"
+        if path.is_file():
+            overrides = tomllib.loads(path.read_text())
+            for key in ("instructions", "intents"):
+                cfg.setdefault(key, {}).update(overrides.get(key, {}))
+            break
+        if (directory / ".git").exists():
+            break
+
+
+def apply_rules(rules, private, selected, task):
+    for rule in rules:
+        if selected and rule["role"] not in private:
+            continue
+        if re.search(rule["pattern"], task):
+            return rule["role"]
+    return selected
+
+
+def setup_chat(replay):
+    if directory := os.getenv("SHPOOL_SESSION_DIR"):
+        # shpool refreshes forward.env only on attach. Both attach and resize send SIGWINCH.
+        env = Path(directory) / "forward.env"
+        attached = None
+
+        def resize(*_):
+            nonlocal attached
+            with suppress(OSError):
+                stamp = env.stat().st_mtime_ns
+                if stamp != attached and (last := replay()):
+                    os.write(2, (last + "\n").encode())
+                attached = stamp
+
+        resize()
+        signal.signal(signal.SIGWINCH, resize)
+    # Import after SIGWINCH setup so readline redraws the prompt after us.
+    import readline
+    readline.set_auto_history(False)
+    status("@role to override · /last to replay · /new to reset · /quit to exit")
+
+
 def main():
     # Reserve only whole options. Unknown flags are ordinary prompt text.
     argv = sys.argv[1:]
@@ -259,50 +450,42 @@ def main():
     words = [word for word in args if word not in ("-p", "--print", "--dry-run")]
     if words and words[0] in ("-h", "--help"):
         return print(__doc__)
+    action = words[0] if len(words) == 1 and not literal else None
+    if action == "stats":
+        return stats()
     path = CONFIG if CONFIG.exists() else EXE.with_suffix(".toml")
     original = path.read_text()
     cfg = tomllib.loads(original)
-    routes, profiles = cfg.get("routes", {}), cfg.get("profiles", {})
+    routes = {role: chain(value) for role, value in cfg.get("routes", {}).items()}
+    profiles = cfg.get("profiles", {})
     private = cfg.get("private", [])
     for role in private:
-        if not profiles.get(routes.get(role), {}).get("local"):
+        if not routes.get(role) or any(not profiles.get(n, {}).get("local") for n in routes[role]):
             raise ValueError(f"@{role} requires a local profile")
     depth = int(os.getenv("COMPAINY_DEPTH") or "0")
     if depth > cfg.get("max_depth", 0):
         raise ValueError("delegation depth limit reached")
     os.environ["COMPAINY_DEPTH"] = str(depth + 1)
-    if words == ["tune"] and not literal:
+    if action == "tune":
         return print(path) if dry else tune(original, cfg)
 
+    cfg["routes"] = routes
+    if action == "doctor":
+        return doctor(cfg)
+    project(cfg)
     piped = not sys.stdin.isatty()
     chat = not (piped or dry or "-p" in args or "--print" in args)
+    rules = [r for r in cfg.get("rules", []) if piped or not r.get("piped")]
+    rules.sort(key=lambda r: r["role"] not in private)
     text = " ".join(words + literal).strip()
     data = sys.stdin.read() if piped else ""
-    if not text and data.startswith("@"):
+    if not text and re.match(r"@[^@\s]", data):
         text, _, data = data.partition("\n")
     commands = not literal or bool(words)
     history = deque()
-    role = pinned = last = None
-    if chat and (directory := os.getenv("SHPOOL_SESSION_DIR")):
-        # shpool refreshes forward.env only on attach. Both attach and resize send SIGWINCH.
-        env = Path(directory) / "forward.env"
-        attached = None
-
-        def resize(*_):
-            nonlocal attached
-            with suppress(OSError):
-                stamp = env.stat().st_mtime_ns
-                if last and stamp != attached:
-                    os.write(2, (last + "\n").encode())
-                attached = stamp
-
-        resize()
-        signal.signal(signal.SIGWINCH, resize)
+    role = pinned = last = session = None
     if chat:
-        # Import after SIGWINCH setup so readline redraws the prompt after us.
-        import readline
-        readline.set_auto_history(False)
-        status("@role to override · /last to replay · /new to reset · /quit to exit")
+        setup_chat(lambda: last)
     while True:
         if not text and not piped:
             commands = chat or not pinned
@@ -316,7 +499,7 @@ def main():
                 status(last or "Nothing to replay.")
                 continue
             if task == "/new":
-                role = pinned = last = None
+                role = pinned = last = session = None
                 history.clear()
                 continue
             if not task:
@@ -325,58 +508,130 @@ def main():
             raise ValueError("empty task")
         target, last = "Routing", "Routing…"
         try:
+            override, effort = pinned, None
             if commands and task.startswith("@"):
-                selected, _, task = task[1:].partition(" ")
-            else:
-                selected = pinned or classify(cfg, role, history, task or data)
-            if selected not in routes:
+                override, _, task = task[1:].partition(" ")
+            combined = "\n".join(filter(None, (task, data)))
+            selection = apply_rules(rules, private, override, combined)
+            if selection is None:
+                selection, effort = classify(cfg, role, history, task or data, chat)
+            task = combined
+            parallel = selection.endswith("+")
+            next_role = selection.removesuffix("+")
+            if next_role not in routes:
                 raise ValueError(f"Unknown role in {path}")
-            if selected != role and (role in private or selected in private):
+            if parallel or next_role != role:
+                session = None
+            if next_role != role and (role in private or next_role in private):
                 history.clear()
-            role = selected
+            role = next_role
             target = f"@{role}"
             if not task and not (piped or dry):
-                pinned, last = role, None
+                pinned, last = selection, None
                 continue
             pinned = role if role in private else None
-            task = "\n".join(filter(None, (task, data)))
-            if not task.strip() and not dry:
+            names = routes[role]
+            if not names:
+                raise ValueError(f"No profiles for @{role}")
+            if dry:
+                return print(f"{role} -> {' + '.join(names) if parallel else names[0]} (print)")
+            if not task.strip():
                 raise ValueError("empty task")
-            prompt = f"Previous conversation:\n{''.join(history)}\nUser: {task}" if history else task
             last = f"{target} still working…"
-            answer = turn(role, prompt, cfg, depth, dry, chat)
-        except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError) as error:
+            previous, session = session, None
+            answer, meta = turn(cfg, role, task, history, previous, depth=depth,
+                                chat=chat, effort=effort, explicit=override is not None, parallel=parallel)
+            session = meta.get("resume")
+        except (KeyboardInterrupt, *FAILURES) as error:
             if not chat:
                 raise
             detail = "canceled" if isinstance(error, KeyboardInterrupt) else f"failed: {error_detail(error)}"
             last = f"{target} {detail}"
             status(last)
             continue
-        if answer is not None:
-            output = answer.rstrip("\n")
-            last = None if role in private else output
+        output = answer.rstrip("\n")
+        last = None if role in private else output
+        if "stream_end" not in meta:
             print(output, flush=True)
         if not chat:
             return
         remember(history, task, answer, cfg.get("history_chars", sys.maxsize))
 
 
-def turn(role, task, cfg, depth, dry, chat):
-    name = cfg["routes"][role]
-    profile = cfg["profiles"].get(name, {})
-    if not (profile.get("local") or profile.get("print")):
-        raise ValueError(f"@{role} needs profiles.{name}.print or .local")
-    route = f"{role} -> {name} (print)"
-    if dry:
-        return route
-    label = f"[@{role} / {name}]" if chat else None
-    status(f"{label} working…" if chat else route)
+def opinions(role, names, attempt, active):
+    sections = []
+    with ThreadPoolExecutor() as pool:
+        try:
+            jobs = {name: pool.submit(attempt, name) for name in names}
+            for name, job in jobs.items():
+                try:
+                    sections.append(f"[@{role} / {name}]\n{job.result()[0].rstrip()}")
+                except FAILURES as error:
+                    status(f"[@{role} / {name}] failed: {error_detail(error)}")
+        except KeyboardInterrupt:
+            active.add(None)  # Also cancel workers still starting.
+            for pid in active - {None}:
+                with suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
+            raise
+    if not sections:
+        raise ValueError("All profiles failed")
+    return "\n\n".join(sections), {}
+
+
+def turn(cfg, role, task, history, previous, *, depth, chat, effort, explicit, parallel):
+    names = cfg["routes"][role]
+    prompt = f"Previous conversation:\n{''.join(history)}\nUser: {task}" if history else task
     instructions = cfg.get("instructions", {}).get(role)
-    if instructions and depth == 0:
-        task = instructions.replace("{cli}", shlex.quote(str(EXE))) + "\n\n" + task
-    if profile.get("local"):
-        return local(profile, task)
-    return run(profile, task, label=label, routes=cfg["routes"])
+    if instructions and not depth:
+        prompt = instructions.replace("{cli}", shlex.quote(str(EXE))) + "\n\n" + prompt
+    timeout = cfg.get("delegate_timeout" if depth else "timeout", 480 if depth else None)
+    live = chat and not parallel
+    active = set() if parallel else None
+
+    def attempt(name, sid=None):
+        profile = cfg["profiles"].get(name, {})
+        label = f"[@{role} / {name}]"
+        status(f"{label} working…" if chat else f"{role} -> {name} (print)")
+        start, meta, ok = time.monotonic(), {}, False
+
+        try:
+            if profile.get("local"):
+                answer = local(profile, prompt)
+            elif profile.get("print"):
+                answer = run(profile, task if sid else prompt, mode="resume" if sid else "print",
+                             label=label if chat else None, routes=cfg["routes"], timeout=timeout,
+                             write=role in cfg.get("writers", []), effort=effort, session=sid, meta=meta,
+                             live=live, telemetry=cfg.get("telemetry"), active=active)
+            else:
+                raise ValueError(f"@{role} needs profiles.{name}.print or .local")
+            new = meta.get("session") or sid
+            if live and profile.get("resume") and new:
+                meta["resume"] = (name, new)
+            ok = True
+            return answer, meta
+        finally:
+            if meta.get("stream_end", "\n") != "\n":
+                print(flush=True)
+            record(cfg, meta, start, role=role, profile=name, explicit=explicit,
+                   effort=effort or profile.get("default_effort"),
+                   fallback=not parallel and name != names[0], resumed=bool(sid), ok=ok)
+
+    if parallel:
+        return opinions(role, names, attempt, active)
+
+    for i, name in enumerate(names):
+        if previous and previous[0] == name:
+            try:
+                return attempt(name, previous[1])
+            except FAILURES:
+                status(f"[@{role} / {name}] resume failed, retrying with history…")
+        try:
+            return attempt(name)
+        except FAILURES as error:
+            if i + 1 == len(names):
+                raise
+            status(f"[@{role} / {name}] failed: {error_detail(error)}, trying {names[i+1]}…")
 
 
 if __name__ == "__main__":
@@ -387,6 +642,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except subprocess.CalledProcessError as error:
+        status(error_detail(error))
         sys.exit(error.returncode)
-    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
-        sys.exit(f"compainy: {error}")
+    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.TimeoutExpired, re.error) as error:
+        sys.exit(f"compainy: {error_detail(error)}")
