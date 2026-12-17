@@ -52,31 +52,45 @@ cat
         return p.stdout
 
     def test_routes(self):
-        for task, profile in [
-            ("Explain this traceback", "agy"),
-            ("Plan a migration without changing files", "agy"),
-            ("How would you fix this?", "agy"),
-            ("Investigate and fix the flaky test", "codex"),
-            ("Explain the issue, then fix it", "codex"),
-            ("Make the search case sensitive", "codex"),
-            ("Do not modify anything, review the diff and write feedback", "claude"),
-            ("Write a plan for migrating the database; no code changes", "agy"),
-            ("Review the diff and make sure tests pass", "claude"),
-            ("Fix the parser without touching the API", "codex"),
-            ("Fix the test and have it reviewed", "codex"),
-            ("Push to main", "codex"),
-            ("Review the changes", "claude"),
-            ("Something unclear", "agy"),
-        ]:
-            with self.subTest(task=task):
-                self.assertEqual(self.call("-p", task).splitlines()[0], profile)
+        self.config.write_text("""
+[router]
+profile = "chooser"
+prompt = "Choose by intent."
+[routes]
+editor = "writer"
+critic = "reader"
+[intents]
+editor = "Revise the document"
+critic = "Check the draft"
+[profiles.chooser]
+print = ["choose"]
+[profiles.writer]
+print = ["echo", "writer", "{prompt}"]
+[profiles.reader]
+print = ["echo", "reader", "{prompt}"]
+""")
+        chooser = self.home / "choose"
+        chooser.write_text('#!/bin/sh\ncat > "$HOME/request"\necho "$PICK"\n')
+        chooser.chmod(0o755)
+        task = "Build this"
+        self.env["PICK"] = "**@critic**"
+        self.assertEqual(self.call("-p", task), "reader Build this\n")
+        prompt, data = (self.home / "request").read_text().split("\n", 1)
+        self.assertEqual(prompt, "Choose by intent.")
+        self.assertEqual(json.loads(data)["roles"], {"editor": "Revise the document", "critic": "Check the draft"})
+        self.env["PICK"] = "editor"
+        self.assertEqual(self.call("--dry-run", task), "editor -> writer (print)\n")
+        self.env["PICK"] = "unknown"
+        self.assertEqual(self.call("-p", task, ok=False, message="Unknown role"), "")
+        chooser.unlink()
+        self.assertEqual(self.call("@critic", task), "reader Build this\n")
 
     def test_options(self):
-        for args in [("Fix this", "--dry-run"), ("@build", "--dry-run", "go")]:
-            self.assertEqual(self.call(*args), "build -> codex (print)\n")
+        self.assertEqual(self.call("@build", "--dry-run", "go"), "build -> codex (print)\n")
         self.assertIn("--dry-run", self.call("@review", "--", "--dry-run"))
         self.assertIn("Explain ls -h", self.call("@review", "Explain", "ls", "-h"))
         self.call("@review", "diff", "-p", tty="", message="review -> claude (print)")
+        self.assertIn("@ask literal", self.call("-p", "@review", tty="@ask literal\n"))
 
     def test_explicit_role_and_pipe(self):
         diff = 'fix $(touch oops)\n+ print("hello")\n'
@@ -88,18 +102,20 @@ cat
 
     def test_missing_local_config(self):
         self.assertEqual(self.call("-p", "@sensitive", data="private", ok=False), "")
-        self.assertIn("sensitive -> alfred", self.call("This is sensitive", "--dry-run"))
-        self.assertIn("sensitive -> alfred", self.call("In this case sensitive data is involved", "--dry-run"))
+        self.assertEqual(self.call("-p", "Build this", ok=False, message="Stopped locally"), "")
+        self.assertIn("sensitive -> alfred", self.call("@sensitive", "--dry-run"))
+        self.config.write_text(CONFIG.replace('sensitive = "alfred"', 'sensitive = "agy"'))
+        self.call("@sensitive", "private", ok=False, message="requires a local profile")
 
     def test_large_diff(self):
         diff = "--- a/file\n+++ b/file\n" + "x" * 200_000
         self.assertIn(diff, self.call("-p", "@review", data=diff))
 
     def test_custom_role(self):
-        self.config.write_text('[routes]\nsensitive="alfred"\nother="echo"\nreview="missing"\n'
-                          '[profiles.echo]\nprint=["echo","{prompt}"]\nflags=["--safe"]\n')
+        self.config.write_text('[routes]\nother="echo"\nreview="missing"\n'
+                               '[profiles.echo]\nprint=["echo","{prompt}"]\nflags=["--safe"]\n')
         self.assertEqual(self.call("@other", "hello"), "--safe hello\n")
-        self.call("hello", ok=False, message="ask")
+        self.call("hello", ok=False, message="router.profile")
         self.call("@review", "diff", ok=False, message="missing")
 
     def test_tune(self):
@@ -120,6 +136,12 @@ cat
         self.call("tune", tty="y\n")
         self.assertEqual(self.config.read_text(), CONFIG.replace('ask       = "agy"', 'ask       = "claude"'))
 
+    def transcript(self, turns):
+        path = self.home / "status"
+        with path.open("w") as status:
+            out = self.call(tty=turns, stderr=status)
+        return out, path.read_text()
+
     def test_live_activity(self):
         # The fake can only succeed if the tool reaches stderr before it finishes.
         (self.home / "agy").write_text("""#!/bin/sh
@@ -132,12 +154,13 @@ echo '{"event":"agent_response","text_delta":"answer"}'
 echo '{"event":"result","result":{"status":"SUCCESS","response":"answer"}}'
 """)
         (self.home / "claude").write_text("""#!/bin/sh
-if grep -q hidden; then echo hidden >&2; exit 2; fi
+if grep -q hidden; then echo "not logged in" >&2; exit 2; fi
+echo hidden >&2
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":"hidden"}]}}'
 echo '{"type":"result","result":"looks good"}'
 """)
         (self.home / "codex").write_text("""#!/bin/sh
-case "$*" in *'exec --json'*) ;; *) exit 1 ;; esac
+case "$*" in *'exec '*'--json'*) ;; *) exit 1 ;; esac
 cat >/dev/null
 cat <<'EOF'
 {"type":"item.started","item":{"type":"command_execution","command":"/bin/bash -lc 'git diff hidden'"}}
@@ -147,37 +170,115 @@ cat <<'EOF'
 {"type":"item.completed","item":{"type":"agent_message","text":"done"}}
 EOF
 """)
-        turns = "Explain A\n@typo\n@review hidden\nRetry\nlocal only hidden\nMore\n@build Fix A\n/quit\n"
-        with (self.home / "status").open("w+") as status:
-            out = self.call(tty=turns, stderr=status)
-            status.seek(0)
-            err = status.read()
+        turns = "@ask Explain A\n@typo\n@review hidden\n@review Retry\n@sensitive hidden\nMore\n@build Fix A\n/quit\n"
+        out, err = self.transcript(turns)
         self.assertIn("Unknown role", err)
         self.assertEqual(err.count("@sensitive failed"), 2)
         self.assertEqual(err.count("[@ask / agy] read_file"), 1)
         self.assertIn("[@build / codex] running git diff\n", err)
         self.assertEqual(err.count("[@build / codex] command_execution"), 2)
         self.assertIn("[@review / claude] Read", err)
-        self.assertIn("@review failed", err)
+        self.assertIn("@review failed: not logged in", err)
         self.assertIn("looks good", out)
         self.assertIn("delegating to @review / claude", err)
         self.assertNotIn("hidden", out + err)
         self.assertEqual((out + err).count("answer"), 1)
         self.assertEqual(out.count("done"), 1)
 
-    def test_chat_context(self):
-        main = runpy.run_path(str(CLI))["main"]
-        remote, local = Mock(return_value="ok"), Mock(return_value="private answer")
-        lines = ["Fix it", "local only secret", "More", "@ask public", "/new", "Explain B", "/quit"]
-        with patch.dict(os.environ, self.env, clear=True), patch("sys.argv", ["compainy", "x" * 9000]), \
+    def chat(self, lines, replies, choices):
+        remote, local = Mock(side_effect=replies), Mock(side_effect=choices)
+        with patch.dict(os.environ, self.env, clear=True), patch("sys.argv", ["compainy", lines[0]]), \
              patch("sys.stdin.isatty", return_value=True), patch("builtins.print"), \
-             patch("builtins.input", side_effect=lines), \
-             patch.dict(main.__globals__, CONFIG=self.home / "missing", run=remote, alfred=local):
-            main()
-        sent = [call.args[1] for call in remote.call_args_list]
-        self.assertEqual(local.call_args_list[0].args, ("local only secret",))
-        self.assertIn("private answer", local.call_args.args[0])
+             patch("builtins.input", side_effect=lines[1:] + ["/quit"]):
+            main = runpy.run_path(str(CLI))["main"]
+            with patch.dict(main.__globals__, run=remote, local=local):
+                main()
+        agents = [call.args[0]["print"][0] for call in remote.call_args_list]
+        return agents, [c.args[1] for c in remote.call_args_list], [c.args[1] for c in local.call_args_list]
+
+    def test_chat_context(self):
+        _, sent, prompts = self.chat(
+            ["x" * 9000, "Fix it", "local only secret", "Build this", "@ask public", "/new", "Explain B"],
+            ["ok"] * 4, ["ask", "build", "sensitive", "private answer", "still private", "ask"])
+        self.assertEqual(prompts[3], "local only secret")
+        self.assertIn("private answer", prompts[4])
+        self.assertIn("User: Build this", prompts[4])
+        self.assertNotIn("private answer", prompts[5])
+        self.assertNotIn("public", prompts[5])
         self.assertLess(len(sent[1]), 8100)
         self.assertIn("Assistant: ok", sent[1])
         self.assertIn("User: Fix it", sent[1])
         self.assertEqual(sent[2:], ["public", "Explain B"])
+
+    def test_error_surfacing(self):
+        (self.home / "codex").unlink()
+        (self.home / "claude").write_text("""#!/bin/sh
+input=$(cat)
+case "$input" in
+  *auth*) printf '\\033[31mNot logged in\\033[0m\\n' >&2; exit 2 ;;
+  *) exit 3 ;;
+esac
+""")
+        turns = "@build hi\n@review auth\n@review silent\n@ask ok\n/quit\n"
+        out, err = self.transcript(turns)
+        self.assertIn("@build failed:", err)
+        self.assertIn("codex", err)
+        self.assertIn("@review failed: Not logged in\n", err)
+        self.assertNotIn("\x1b", err)
+        self.assertIn("@review failed: exit 3\n", err)
+        self.assertIn("agy\n", out)
+
+    def test_cancel_kills_process_group(self):
+        # Once the task arrives, interrupt Compainy with a child still running.
+        (self.home / "codex").write_text("""#!/bin/sh
+cat >/dev/null
+trap 'wait; exit' TERM
+sleep 10 &
+echo $! > child.pid
+kill -INT "$PPID"
+wait
+""")
+        out = self.call(tty="@build slow\n@ask recovered\n/quit\n", message="@build canceled")
+        self.assertIn("agy", out)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.home / "child.pid").read_text()), 0)
+
+    def test_recursion_guard(self):
+        ran = self.home / "ran"
+        (self.home / "codex").write_text('#!/bin/sh\necho "DEPTH=$COMPAINY_DEPTH"\ncat\n')
+        (self.home / "agy").write_text(f'#!/bin/sh\ntouch {ran}\nexit 1\n')
+        top = self.call("-p", "@build", "work")
+        self.assertIn("DEPTH=1", top)
+        self.assertIn("To delegate,", top)
+        self.env["COMPAINY_DEPTH"] = "1"
+        hop = self.call("-p", "@build", "work")
+        self.assertIn("DEPTH=2", hop)
+        self.assertNotIn("To delegate,", hop)
+        self.env["COMPAINY_DEPTH"] = "2"
+        self.call("-p", "@ask", "work", ok=False, message="delegation depth limit reached")
+        self.assertFalse(ran.exists())
+        self.call("-p", "@sensitive", "work", ok=False, message="delegation depth limit reached")
+
+    def test_handoff_and_whole_turns(self):
+        agents, sent, prompts = self.chat(
+            ["Write a plan " + "a" * 3500, "Build this " + "b" * 3500, "Review the changes " + "c" * 3500,
+             "Why did you change that?", "@sensitive secret", "@build", "Explain this"],
+            ["ok1", "ok2", "ok3", "ok4", "ok5"], ["ask", "build", "review", "ask", "private"])
+        self.assertEqual(agents, ["agy", "codex", "claude", "agy", "codex"])
+        self.assertIn("User: Write a plan ", sent[1])
+        self.assertIn("Assistant: ok1", sent[1])
+        self.assertIn("User: Write a plan ", sent[2])
+        self.assertIn("User: Build ", sent[2])
+        self.assertNotIn("Write a plan ", sent[3])
+        self.assertTrue(sent[3].startswith("Previous conversation:\nUser: Build "))
+        self.assertIn("User: Review ", sent[3])
+        self.assertIn("Assistant: ok3", sent[3])
+        decision = json.loads(prompts[1].splitlines()[-1])
+        self.assertEqual(decision["previous_role"], "ask")
+        self.assertIn("Assistant: ok1", decision["history"])
+        self.assertTrue(decision["request"].startswith("Build this"))
+        self.assertEqual(prompts[-1], "secret")
+        self.assertNotIn("secret", sent[4])
+        self.assertNotIn("private", sent[4])
+        self.assertNotIn("Previous conversation:", sent[4])
+        self.assertTrue(sent[4].endswith("\n\nExplain this"))
