@@ -6,6 +6,7 @@ Compainy routes tasks to signed-in agent CLIs on `PATH`. Requires Python 3.11+.
 
 ```sh
 ./compainy                                      # chat
+./compainy --serve                              # browser chat at the printed URL
 ./compainy --dry-run 'Push to main'             # route without running a worker
 ./compainy -p @ask -- 'What does --dry-run do?' # ask once, skip the router
 git diff | ./compainy                           # review a diff
@@ -19,6 +20,8 @@ Chat resumes the same agent’s session when possible. Role changes and failed r
 
 - `Ctrl-C` cancels, `/new` resets and `/quit` exits.
 - `/last` replays the latest public reply or status. Replay stays in memory and clears on reset or exit. Over SSH, reattaching to `shpool` in `simple` restore mode replays automatically.
+
+Browser chat listens on localhost (port 8765, configurable with `COMPAINY_PORT`). **Keep the URL secret. Anyone with it can run `@build`.** For remote access use `ssh -L 8765:127.0.0.1:8765 host`. The browser accepts uncertain routes automatically and shows replies when complete. Use `@role` to choose explicitly. Closing the tab leaves the session running.
 
 ## Privacy
 

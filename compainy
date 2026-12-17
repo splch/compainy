@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""compainy [-p | --print] [--dry-run] [@role] [task ...]
+"""compainy [-p | --print | --serve] [--dry-run] [@role] [task ...]
 compainy tune | stats | doctor
 
 @role skips routing. /last replays. /new resets. /quit exits.
@@ -441,13 +441,89 @@ def setup_chat(replay):
     status("@role to override · /last to replay · /new to reset · /quit to exit")
 
 
+PAGE = r"""<!doctype html><meta charset=utf-8><title>compainy</title>
+<style>body{max-width:48em;margin:2em auto;padding:0 1em}pre{white-space:pre-wrap;overflow-wrap:anywhere}input{width:100%;font:inherit}</style>
+<pre></pre><form><input autofocus required placeholder="Message or @role · /last · /new · /quit"></form>
+<script>
+const log = document.querySelector('pre'), box = document.querySelector('input')
+document.querySelector('form').onsubmit = async event => {
+  event.preventDefault()
+  const body = box.value.trim()
+  if (!body) return
+  log.textContent += '› ' + body + '\n'
+  box.value = ''
+  box.disabled = true
+  box.scrollIntoView()
+  try {
+    const response = await fetch(location.pathname, {method:'POST', body})
+    if (!response.ok) throw Error()
+    log.textContent += await response.text() + '\n\n'
+  } catch { log.textContent += 'Connection lost. The task may still be running.\n' }
+  box.disabled = body === '/quit'
+  box.focus()
+  box.scrollIntoView()
+}
+</script>"""
+
+
+def serve():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from queue import SimpleQueue
+    from secrets import token_urlsafe
+
+    path = "/" + token_urlsafe()
+    tasks = SimpleQueue()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass  # Keep the secret URL out of access logs.
+
+        def do_GET(self):
+            if self.path != path:
+                return self.send_error(404)
+            self.respond(PAGE, "html")
+
+        def do_POST(self):
+            if self.path != path:
+                return self.send_error(404)
+            try:
+                size = int(self.headers.get("Content-Length", 0))
+                task = self.rfile.read(max(0, size)).decode().strip()
+            except ValueError:
+                return self.send_error(400)
+            if not task:
+                return self.send_error(400)
+            if task == "/quit":
+                self.respond("Session ended.")
+                return tasks.put((task, None))
+            done = SimpleQueue()
+            tasks.put((task, done))
+            self.respond(done.get())
+
+        def respond(self, text, kind="plain"):
+            body = text.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", f"text/{kind}; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", int(os.getenv("COMPAINY_PORT") or 8765)), Handler)
+    Thread(target=server.serve_forever, daemon=True).start()
+    status(f"http://127.0.0.1:{server.server_port}{path}")
+    return tasks
+
+
 def main():
     # Reserve only whole options. Unknown flags are ordinary prompt text.
     argv = sys.argv[1:]
     end = argv.index("--") if "--" in argv else len(argv)
     args, literal = argv[:end], argv[end + 1:]
     dry = "--dry-run" in args
-    words = [word for word in args if word not in ("-p", "--print", "--dry-run")]
+    web = "--serve" in args
+    words = [word for word in args if word not in ("-p", "--print", "--dry-run", "--serve")]
     if words and words[0] in ("-h", "--help"):
         return print(__doc__)
     action = words[0] if len(words) == 1 and not literal else None
@@ -473,8 +549,10 @@ def main():
     if action == "doctor":
         return doctor(cfg)
     project(cfg)
-    piped = not sys.stdin.isatty()
+    piped = not web and not sys.stdin.isatty()
     chat = not (piped or dry or "-p" in args or "--print" in args)
+    if web and not chat:
+        raise ValueError("--serve requires chat mode")
     rules = [r for r in cfg.get("rules", []) if piped or not r.get("piped")]
     rules.sort(key=lambda r: r["role"] not in private)
     text = " ".join(words + literal).strip()
@@ -484,23 +562,34 @@ def main():
     commands = not literal or bool(words)
     history = deque()
     role = pinned = last = session = None
-    if chat:
+    if web:
+        tasks = serve()
+        done = reply = None
+    elif chat:
         setup_chat(lambda: last)
     while True:
         if not text and not piped:
             commands = chat or not pinned
-            active = f" @{pinned}" if pinned else ""
-            text = input(f"compainy{active} › ").strip()
+            if web:
+                if done:
+                    done.put(reply or last or "")
+                text, done = tasks.get()
+                reply = None
+            else:
+                active = f" @{pinned}" if pinned else ""
+                text = input(f"compainy{active} › ").strip()
         task, text = text, ""
         if chat and commands:
             if task == "/quit":
                 return
             if task == "/last":
-                status(last or "Nothing to replay.")
+                reply = last or "Nothing to replay."
+                status(reply)
                 continue
             if task == "/new":
                 role = pinned = last = session = None
                 history.clear()
+                reply = "Session reset."
                 continue
             if not task:
                 continue
@@ -514,7 +603,7 @@ def main():
             combined = "\n".join(filter(None, (task, data)))
             selection = apply_rules(rules, private, override, combined)
             if selection is None:
-                selection, effort = classify(cfg, role, history, task or data, chat)
+                selection, effort = classify(cfg, role, history, task or data, chat and not web)
             task = combined
             parallel = selection.endswith("+")
             next_role = selection.removesuffix("+")
@@ -528,6 +617,7 @@ def main():
             target = f"@{role}"
             if not task and not (piped or dry):
                 pinned, last = selection, None
+                reply = f"Using @{selection}"
                 continue
             pinned = role if role in private else None
             names = routes[role]
@@ -549,10 +639,10 @@ def main():
             last = f"{target} {detail}"
             status(last)
             continue
-        output = answer.rstrip("\n")
-        last = None if role in private else output
+        reply = answer.rstrip("\n")
+        last = None if role in private else reply
         if "stream_end" not in meta:
-            print(output, flush=True)
+            print(reply, flush=True)
         if not chat:
             return
         remember(history, task, answer, cfg.get("history_chars", sys.maxsize))

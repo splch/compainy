@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+from urllib.error import HTTPError
+from urllib.request import urlopen
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -86,6 +88,32 @@ print = ["echo", "reader", "{prompt}"]
         self.assertEqual(self.call("-p", task, ok=False, message="Unknown role"), "")
         chooser.unlink()
         self.assertEqual(self.call("@critic", task), "reader Build this\n")
+
+    def test_serve(self):
+        self.config.write_text('[routes]\nask = "echo"\n[profiles.echo]\nprint = ["cat"]\n')
+        with subprocess.Popen([CLI, "--serve"], env=dict(self.env, COMPAINY_PORT="0"),
+                              cwd=self.home, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True) as server:
+            try:
+                url = server.stderr.readline().strip()
+                self.assertTrue(url.startswith("http://127.0.0.1:"), url)
+
+                def request(task=None, path=url):
+                    with urlopen(path, task.encode() if task else None, timeout=3) as response:
+                        return response.read().decode()
+
+                self.assertIn("<form>", request())
+                with self.assertRaises(HTTPError) as error:
+                    request("wrong", url + "x")
+                self.assertEqual(error.exception.code, 404)
+                self.assertEqual(request("@ask hello"), "hello")
+                self.assertEqual(request("/last"), "hello")
+                request("/new")
+                self.assertEqual(request("/last"), "Nothing to replay.")
+                request("/quit")
+                self.assertEqual(server.wait(timeout=3), 0)
+            finally:
+                server.kill()
 
     def test_options(self):
         self.assertEqual(self.call("@build", "--dry-run", "go"), "build -> codex (print)\n")
