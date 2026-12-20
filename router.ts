@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext, ModelRouteRequest } from "@earendi
 
 const agy = "antigravity/gemini-4-neon" // pi-agy-provider
 const codex = "openai-codex/gpt-6.3-astra"
-const claude = "claude-code-cli/opus" // claude-code-pi
+const claude = "claude-code-cli/fable" // claude-code-pi
 const routes = { ask: [agy, claude], build: [codex, claude], review: [claude, codex] }
 const configured = Object.values(routes).flat()
 type Role = keyof typeof routes
