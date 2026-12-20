@@ -265,9 +265,9 @@ document.addEventListener('click', event => {
 
 // Illustrative routes from compainy.example.json, not live requests.
 const routes = {
-  ask: ['Explain how the router picks a model.', 'antigravity/gemini-4-neon', 'claude-code-cli/fable'],
+  ask: ['Explain how the router picks a model.', 'antigravity/gemini-4-neon', 'openai-codex/gpt-6.3-astra'],
   build: ['Add a dark mode toggle to the header.', 'openai-codex/gpt-6.3-astra', 'claude-code-cli/fable'],
-  review: ['Check this patch for race conditions.', 'claude-code-cli/fable', 'openai-codex/gpt-6.3-astra'],
+  review: ['Check this patch for race conditions.', 'openai-codex/gpt-6.3-astra', 'claude-code-cli/fable'],
 }
 const roles = document.querySelectorAll('[data-role]')
 const output = document.querySelector('.output')
