@@ -1,40 +1,82 @@
-// pi -e ./router.ts --model compainy/auto
-// Set NODE_DEBUG=compainy to trace decisions.
-// Public sessions only: Pi shares history and tools across providers.
+// pi -e ./router.ts --model compainy/auto --compainy-config ./compainy.example.json
+// NODE_DEBUG=compainy traces routing decisions.
+// Use only for public sessions. Pi shares history and tools across providers.
+import { readFileSync, statSync } from "node:fs"
+import { homedir } from "node:os"
+import { join, resolve } from "node:path"
 import { debuglog } from "node:util"
-import type { ExtensionAPI, ExtensionContext, ModelRouteRequest } from "@earendil-works/pi-coding-agent"
+import type { ExtensionAPI, ExtensionContext, ModelRegistry, ModelRouteRequest } from "@earendil-works/pi-coding-agent"
 
 const trace = debuglog("compainy")
-const agy = "antigravity/gemini-4-neon" // pi-agy-provider
-const codex = "openai-codex/gpt-6.3-astra"
-const claude = "claude-code-cli/fable" // claude-code-pi
-const routes = { ask: [agy, claude], build: [codex, claude], review: [claude, codex] }
-const configured = [...new Set(Object.values(routes).flat())]
+const roles = ["ask", "build", "review"] as const
 const levels = ["off", "low", "medium", "high"] as const
 
-type Role = keyof typeof routes
-type State = { role: Role, index: number }
+type Role = typeof roles[number]
+type State = { role: Role, key: string }
+type Config = { routes: Record<Role | "direct", string[]>, classifier?: string }
 type Request = ModelRouteRequest<State>
 type Model = Request["model"]
 const id = (m: Model) => `${m.provider}/${m.id}`
 
+function validId(value: unknown) {
+  return typeof value === "string" && /^[^/\s]+\/\S+$/.test(value) && value !== "compainy/auto"
+}
+
+function readConfig(path: string): Config {
+  const { routes, classifier } = JSON.parse(readFileSync(path, "utf8")) ?? {}
+  for (const role of roles) {
+    const list = routes?.[role]
+    if (!Array.isArray(list) || !list.length || !list.every(validId)) {
+      throw Error(`routes.${role} must be a nonempty array of provider/model IDs`)
+    }
+  }
+  if (classifier !== undefined && !validId(classifier)) throw Error("classifier must be a provider/model ID")
+  routes.direct = [...new Set(roles.flatMap(role => routes[role]))]
+  return { routes, classifier }
+}
+
+function configLoader(pi: ExtensionAPI) {
+  let cache: { stamp: string, config: Config } | undefined
+  return (ctx: ExtensionContext) => {
+    const override = pi.getFlag("compainy-config") ?? process.env.COMPAINY_CONFIG
+    const agentDir = process.env.PI_CODING_AGENT_DIR || "~/.pi/agent"
+    const file = typeof override === "string" ? override : join(agentDir, "compainy.json")
+    let path = file.startsWith("~/") ? join(homedir(), file.slice(2)) : resolve(ctx.cwd, file)
+    try {
+      let stat
+      if (override === undefined && ctx.isProjectTrusted()) {
+        const local = join(ctx.cwd, ".pi", "compainy.json")
+        stat = statSync(local, { bigint: true, throwIfNoEntry: false })
+        if (stat) path = local
+      }
+      const { ino, mtimeNs } = stat ?? statSync(path, { bigint: true })
+      const stamp = `${path}:${ino}:${mtimeNs}`
+      if (cache?.stamp !== stamp) cache = { stamp, config: readConfig(path) }
+      return cache.config
+    } catch (error) {
+      const detail = error instanceof SyntaxError ? "Invalid JSON" : error instanceof Error ? error.message : error
+      throw Error(`Cannot load ${path}: ${detail}. See compainy.example.json`)
+    }
+  }
+}
+
 const questions = {
   role: {
     type: "choice",
-    instructions: "Which role best fits the latest prompt? Use history only to resolve references.",
+    instructions: "Match the latest prompt to a role. Use history only to resolve references.",
     criteria: {
       ask: "Chat, answer questions, explain, research, or plan.",
-      build: "Implement code, edit files, test, or run commands.",
-      review: "Assess changes or find defects.",
+      build: "Write code, edit files, test, or run commands.",
+      review: "Review changes or find bugs.",
     } satisfies Record<Role, string>,
   },
   effort: {
     type: "choice",
-    instructions: "How much reasoning does the latest prompt need?",
+    instructions: "How much reasoning does this prompt need?",
     criteria: {
       low: "Simple lookup, explanation, or mechanical change.",
-      medium: "Routine multi-step work, implementation, or review.",
-      high: "Subtle debugging, design, complex reasoning, or high-stakes changes.",
+      medium: "Routine multistep work, implementation, or review.",
+      high: "Difficult debugging, design, complex reasoning, or high-stakes changes.",
     },
   },
 } as const
@@ -42,7 +84,9 @@ const questions = {
 const followUp = /^(yes|yep|ok(?:ay)?|sure|continue|proceed|go (ahead|on)|do (it|that)|keep going|next|again)( please)?[.!?]*$/i
 const providerBlocked = /\b(401|402|403|429|503|529)\b|rate[ _-]?limit|quota|overload|capacity|unauthorized|insufficient credits/i
 
-async function classify({ messages, signal, state }: Request, { modelRegistry: models }: ExtensionContext) {
+// Return null to keep prior effort or undefined to use the user's limit.
+async function classify({ reason, messages, signal, state }: Request, models: ModelRegistry, classifier?: string) {
+  if (reason !== "user") return null
   const turns = messages.filter(m => m.role === "user")
   function text(index: number) {
     const content = turns.at(index)?.content ?? ""
@@ -50,13 +94,14 @@ async function classify({ messages, signal, state }: Request, { modelRegistry: m
     return content.filter(b => b.type === "text").map(b => b.text).join("\n").trim()
   }
   const prompt = text(-1)
-  if (!prompt || (state && followUp.test(prompt))) return null // Skip Clef and keep the prior effort.
+  if (!prompt || (state && followUp.test(prompt))) return null
+  if (!classifier) return
 
-  const classifiers = await models.getAvailableOfType("classifier", "openrouter", { signal })
-  const clef = classifiers.find(m => m.id === "cloudflare/clef")
-  if (!clef) return
+  const [provider, ...name] = classifier.split("/")
+  const model = models.findOfType("classifier", provider, name.join("/"))
+  if (!model) return
 
-  // Exclude assistant text, tool arguments, and tool output.
+  // Omit tool arguments and output.
   const tools = messages.filter(m => m.role === "toolResult").slice(-4)
     .map(m => m.isError ? `${m.toolName}:error` : m.toolName)
   const input = {
@@ -64,14 +109,14 @@ async function classify({ messages, signal, state }: Request, { modelRegistry: m
     turns: turns.length,
     prompt: prompt.length > 16_000 ? prompt.slice(0, 12_000) + "…" + prompt.slice(-3_999) : prompt,
   }
-  const { answers, stopReason } = await models.classify(clef, { state: input, questions }, { signal })
+  const { answers, stopReason } = await models.classify(model, { state: input, questions }, { signal })
   const { role, effort } = answers
-  if (stopReason !== "stop" || role?.type !== "choice" || !Object.hasOwn(routes, role.choice)) return
+  if (stopReason !== "stop" || role?.type !== "choice" || !Object.hasOwn(questions.role.criteria, role.choice)) return
   const validEffort = effort?.type === "choice" && Object.hasOwn(questions.effort.criteria, effort.choice)
   return { role: role.choice as Role, probabilities: role.probabilities, effort: validEffort ? effort.choice : undefined }
 }
 
-// A warm prefix raises the lead needed to switch roles, up to 20 points at 32k tokens.
+// At 32k cached tokens, switching roles takes a 20-point lead.
 function cacheMargin({ previous, messages }: Request) {
   const last = messages.findLast(m => m.role === "assistant")
   if (!previous || !last || last.stopReason === "error" || last.stopReason === "aborted") return 0
@@ -82,10 +127,12 @@ function cacheMargin({ previous, messages }: Request) {
 }
 
 export default function (pi: ExtensionAPI) {
+  pi.registerFlag("compainy-config", { type: "string", description: "Path to compainy.json" })
+  const loadConfig = configLoader(pi)
   const blockedUntil = new Map<string, number>()
   const healthy = (key: string) => (blockedUntil.get(key) ?? 0) <= Date.now()
   function coolDown(key: string, error = "") {
-    if (!configured.includes(key) || !providerBlocked.test(error)) return false
+    if (!providerBlocked.test(error)) return false
     blockedUntil.set(key, Date.now() + 60_000)
     return true
   }
@@ -98,7 +145,7 @@ export default function (pi: ExtensionAPI) {
     if (m.stopReason === "stop" || m.stopReason === "toolUse") blockedUntil.delete(key)
   })
 
-  // Apply preferences in order. Keep at least one candidate.
+  // Apply each preference only if a model still qualifies.
   function narrow(pool: Model[], { messages, reason }: Request, ctx: ExtensionContext, filters: string[]) {
     function prefer(label: string, test: (model: Model) => boolean) {
       const matches = pool.filter(test)
@@ -122,7 +169,8 @@ export default function (pi: ExtensionAPI) {
     async route(request, ctx) {
       const { reason, previous, failed, signal, state, thinkingLevel: ceiling } = request
       const started = Date.now()
-      const choice = reason === "user" ? await classify(request, ctx).catch(() => undefined) : null
+      const { routes, classifier } = loadConfig(ctx)
+      const choice = await classify(request, ctx.modelRegistry, classifier).catch(() => undefined)
       signal?.throwIfAborted()
 
       const prev = previous && id(previous.model)
@@ -131,24 +179,25 @@ export default function (pi: ExtensionAPI) {
       const available = new Map(ctx.modelRegistry.getAvailable().map(m => [id(m), m]))
       const filters: string[] = []
       let role = state?.role ?? "ask"
-      let preferred = reason === "direct" ? prev : state && routes[role][state.index]
+      if (!classifier && choice === undefined) role = "ask"
+      let preferred = reason === "direct" ? prev : state?.key
       if (choice) {
         const { role: next, probabilities: scores } = choice
-        const primary = routes[next][0]
-        const canStay = prev && prev === preferred && prev !== primary && available.has(prev) && healthy(prev)
+        const canStay = prev && prev === preferred && routes[role].includes(prev)
+          && prev !== routes[next][0] && available.has(prev) && healthy(prev)
         if (canStay && next !== role && scores && scores[next] - scores[role] < cacheMargin(request)) {
           filters.push("cache")
         } else {
           role = next
-          preferred = primary
+          preferred = undefined
         }
       }
 
       // Keep tool loops and transient retries on the same model.
       const task = reason === "direct" ? "direct" : role
-      const targets = task === "direct" ? configured : routes[task]
+      const targets = routes[task]
       const lock = reason === "continuation" ? prev : !blocked && failedId
-      let model = lock && configured.includes(lock) ? available.get(lock) : undefined
+      let model = lock && routes.direct.includes(lock) ? available.get(lock) : undefined
       if (!model) {
         const candidates = targets.map(key => available.get(key)).filter(m => m !== undefined)
         if (!candidates.length) throw Error(`No available provider for ${task} (${targets.join(", ")})`)
@@ -161,13 +210,12 @@ export default function (pi: ExtensionAPI) {
       const capped = levels.find(level => level === suggested || level === ceiling) ?? ceiling
       const thinkingLevel = reason === "direct" ? "off" : capped
       const chosen = id(model)
-      const clef = reason !== "user" ? undefined : choice === null ? "skipped" : choice ?? "unavailable"
-      trace("%j", { reason, prev, clef, role, filters, failedId, chosen, thinkingLevel, ms: Date.now() - started })
+      const classification = reason !== "user" ? undefined : choice === null ? "skipped" : choice ?? "unavailable"
+      trace("%j", { reason, prev, classification, role, filters, failedId, chosen, thinkingLevel, ms: Date.now() - started })
 
       if (reason === "direct") return { model, thinkingLevel }
-      const index = targets.indexOf(chosen)
-      const unchanged = index < 0 || (state?.role === role && state.index === index)
-      return { model, thinkingLevel, state: unchanged ? state : { role, index } }
+      const unchanged = !targets.includes(chosen) || (state?.role === role && state.key === chosen)
+      return { model, thinkingLevel, state: unchanged ? state : { role, key: chosen } }
     },
   })
 }

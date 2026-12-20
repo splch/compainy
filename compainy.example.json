@@ -1,0 +1,8 @@
+{
+  "classifier": "openrouter/cloudflare/clef",
+  "routes": {
+    "ask": ["antigravity/gemini-4-neon", "claude-code-cli/fable"],
+    "build": ["openai-codex/gpt-6.3-astra", "claude-code-cli/fable"],
+    "review": ["claude-code-cli/fable", "openai-codex/gpt-6.3-astra"]
+  }
+}

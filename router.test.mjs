@@ -1,5 +1,8 @@
-// Run offline: node --test router.test.mjs
+// node --test
 import assert from "node:assert/strict"
+import { mkdirSync, mkdtempDisposableSync, renameSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import test from "node:test"
 import compainy from "./router.ts"
 
@@ -9,10 +12,14 @@ const build = model("openai-codex", "gpt-6.3-astra")
 const review = { ...model("claude-code-cli", "fable"), input: ["text", "image"], contextWindow: 256_000 }
 const user = content => ({ role: "user", content })
 
-function setup(models = [ask, build, review]) {
+const example = join(import.meta.dirname, "compainy.example.json")
+
+function setup(models = [ask, build, review], options = { flag: example }) {
   const calls = []
   let route, messageEnd
   compainy({
+    registerFlag(name) { assert.equal(name, "compainy-config") },
+    getFlag() { return options.flag },
     registerVirtualModel(definition) { route = definition.route },
     on(event, handler) { if (event === "message_end") messageEnd = handler },
   })
@@ -20,9 +27,9 @@ function setup(models = [ask, build, review]) {
   function run({ role = "build", effort = "medium", probabilities = {}, tokens, ...request } = {}) {
     const modelRegistry = {
       getAvailable: () => models,
-      getAvailableOfType: async () => [{ id: "cloudflare/clef" }],
-      async classify(_, input) {
-        calls.push(input)
+      findOfType: (type, provider, id) => ({ type, provider, id }),
+      async classify(model, input) {
+        calls.push({ model, input })
         if (role === null) throw Error("offline")
         const answers = {
           role: { type: "choice", choice: role, probabilities },
@@ -31,14 +38,82 @@ function setup(models = [ask, build, review]) {
         return { stopReason: "stop", answers }
       },
     }
-    const ctx = { modelRegistry, getContextUsage: () => ({ tokens }) }
+    const ctx = {
+      modelRegistry,
+      cwd: options.cwd ?? process.cwd(),
+      isProjectTrusted: () => options.trusted ?? false,
+      getContextUsage: () => ({ tokens }),
+    }
     return route({ reason: "user", messages: [user("Change it")], thinkingLevel: "high", ...request }, ctx)
   }
   const pick = async request => (await run(request)).model.id
   return { run, pick, calls, messageEnd }
 }
 
-test("Clef sees the final instruction but not assistant or tool output", async () => {
+function workspace(t) {
+  const { path, remove } = mkdtempDisposableSync(join(tmpdir(), "compainy-"))
+  t.after(remove)
+  return path
+}
+
+const config = (primary, classifier, code = "custom/code") => JSON.stringify({ classifier, routes: {
+  ask: [primary], build: [code], review: ["custom/check"],
+} })
+
+test("config precedence respects project trust", async t => {
+  const cwd = workspace(t)
+  mkdirSync(join(cwd, ".pi"))
+  const env = { PI_CODING_AGENT_DIR: cwd }
+  t.mock.property(process, "env", env)
+  const options = { cwd }
+  const files = { global: "compainy.json", project: ".pi/compainy.json", env: "env.json", flag: "flag.json" }
+  for (const [name, file] of Object.entries(files)) writeFileSync(join(cwd, file), config(`custom/${name}`))
+  const { pick } = setup(Object.keys(files).map(name => model("custom", name)), options)
+  assert.equal(await pick(), "global")
+  options.trusted = true
+  assert.equal(await pick(), "project")
+  env.COMPAINY_CONFIG = files.env
+  assert.equal(await pick(), "env")
+  options.flag = files.flag
+  assert.equal(await pick(), "flag")
+})
+
+test("reloading config drops removed models and classifiers", async t => {
+  const flag = join(workspace(t), "routes.json")
+  const models = ["chat", "code", "other"].map(name => model("custom", name))
+  const { run, pick, calls } = setup(models, { flag })
+  writeFileSync(flag, config("custom/chat", "decisions/nested/id"))
+  const { state, ...previous } = await run()
+  assert.equal(previous.model.id, "code")
+  assert.deepEqual(calls[0].model, { type: "classifier", provider: "decisions", id: "nested/id" })
+  writeFileSync(flag + ".new", config("custom/other", undefined, "custom/chat"))
+  renameSync(flag + ".new", flag)
+  assert.equal(await pick(), "other")
+  assert.equal(await pick({ state, previous }), "other")
+  assert.equal(await pick({ reason: "direct", previous }), "other")
+  assert.equal(await pick({ state, previous, reason: "continuation" }), "chat")
+  assert.equal(calls.length, 1)
+})
+
+test("config errors name the file and clear after repair", async t => {
+  const flag = join(workspace(t), "bad.json")
+  const { run, pick } = setup([model("custom", "chat")], { flag })
+  await assert.rejects(run(), /bad\.json.*ENOENT/)
+  for (const [text, error] of [
+    ["private input", /bad\.json: Invalid JSON\. See compainy\.example\.json$/],
+    ["{}", /bad\.json.*routes\.ask/],
+    [config("invalid"), /bad\.json.*routes\.ask/],
+    [config("compainy/auto"), /bad\.json.*routes\.ask/],
+    [config("custom/chat", "invalid"), /bad\.json.*classifier/],
+  ]) {
+    writeFileSync(flag, text)
+    await assert.rejects(run(), error)
+  }
+  writeFileSync(flag, config("custom/chat"))
+  assert.equal(await pick(), "chat")
+})
+
+test("classifier input keeps the final instruction and omits private output", async () => {
   const { run, calls } = setup()
   const { state } = await run()
   const prompt = "x".repeat(100_000) + "review this patch"
@@ -51,7 +126,7 @@ test("Clef sees the final instruction but not assistant or tool output", async (
   const result = await run({ messages, state, role: "review", effort: "low" })
   assert.equal(result.model.id, review.id)
   assert.equal(result.thinkingLevel, "low")
-  const input = JSON.stringify(calls.at(-1))
+  const input = JSON.stringify(calls.at(-1).input)
   assert.match(input, /review this patch/)
   assert.doesNotMatch(input, /private/)
   assert.ok(input.length < prompt.length)
@@ -65,7 +140,7 @@ test("the user's thinking level caps effort", async () => {
   }
 })
 
-test("fall back on classifier errors, but honor cancellation", async () => {
+test("routing survives classifier errors and honors cancellation", async () => {
   const { run, pick } = setup()
   const { state } = await run()
   assert.equal(await pick({ role: null }), ask.id)
@@ -90,7 +165,6 @@ test("a warm cache favors the current role in close calls", async () => {
 test("tool loops, follow-ups, and transient retries stay on the current model", async () => {
   const { run, calls } = setup()
   const { state, ...previous } = await run({ effort: "low" })
-  const initialCalls = calls.length
   const failed = { ...previous, message: { errorMessage: "connection reset" } }
   for (const request of [
     { reason: "continuation", previous, tokens: 150_000 },
@@ -104,13 +178,12 @@ test("tool loops, follow-ups, and transient retries stay on the current model", 
   const direct = await run({ reason: "direct", previous })
   assert.equal(direct.model.id, previous.model.id)
   assert.equal(direct.thinkingLevel, "off")
-  assert.equal(calls.length, initialCalls)
+  assert.equal(calls.length, 1)
 })
 
-test("a rate limit triggers failover until the cooldown ends", async t => {
+test("a rate limit diverts requests for one minute", async t => {
   const { run, pick } = setup()
-  let now = 100_000
-  t.mock.method(Date, "now", () => now)
+  t.mock.timers.enable({ apis: ["Date"] })
 
   const { state, ...previous } = await run({ effort: "low" })
   const failed = { ...previous, message: { errorMessage: "429 rate limit" } }
@@ -120,7 +193,7 @@ test("a rate limit triggers failover until the cooldown ends", async t => {
   assert.equal(await pick(), review.id)
   assert.notEqual(await pick({ reason: "direct", previous }), previous.model.id)
 
-  now += 3_600_000
+  t.mock.timers.tick(60_000)
   assert.equal(await pick(), previous.model.id)
 })
 
@@ -135,7 +208,7 @@ test("a successful response clears the cooldown early", async () => {
   assert.equal(await pick(), build.id)
 })
 
-test("prefer vision and context fit without excluding the only model", async () => {
+test("vision and context preferences never empty the pool", async () => {
   const { pick } = setup()
   assert.equal(await pick({ messages: [user([{ type: "image" }])] }), review.id)
   assert.equal(await pick({ tokens: 150_000 }), review.id)
