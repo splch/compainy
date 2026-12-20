@@ -4,13 +4,17 @@ const motion = document.querySelector('#motion')
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
 const canvas = document.querySelector('canvas')
 const ctx = canvas.getContext('2d')
-let width, height, frame, previousTime
+let width, height, mobile, frame, previousTime
 let visible = false
 let paused = reducedMotion.matches
 
 // Sparks travel parallel to the speed lines in the illustration.
 const sparks = []
 const colors = ['#ff277f', '#ff65b3', '#a681ff', '#fcf0ff']
+function randomColor() {
+  return colors[Math.floor(Math.random() * colors.length)]
+}
+
 function spark(x, y, burst = false) {
   const size = Math.random() ** 3
   const angle = burst ? Math.random() * Math.PI * 2 : -.66 + Math.random() * .18
@@ -18,7 +22,7 @@ function spark(x, y, burst = false) {
   return {
     x, y, angle, speed, burst,
     length: burst ? 8 + size * 44 : 3 + size * 29,
-    color: colors[Math.floor(Math.random() * colors.length)],
+    color: randomColor(),
     age: 0,
   }
 }
@@ -26,6 +30,7 @@ function spark(x, y, burst = false) {
 function resize() {
   width = canvas.clientWidth
   height = canvas.clientHeight
+  mobile = width <= 760
   const ratio = Math.min(devicePixelRatio, 1.5)
   canvas.width = width * ratio
   canvas.height = height * ratio
@@ -42,14 +47,13 @@ const stars = Array.from({ length: 175 }, () => ({
   angle: Math.random() * Math.PI * 2,
   depth: Math.random(),
   speed: .25 + Math.random() * .72,
-  color: colors[Math.floor(Math.random() * colors.length)],
+  color: randomColor(),
 }))
 let clock = 0
 let impact
 const trail = []
 
 function warp(dt, boost) {
-  const mobile = width <= 760
   const x = width * ((mobile ? .51 : .68) + .05 * Math.sin(clock * 1.6))
   const y = mobile ? width * .61 : height * (.56 + .08 * Math.cos(clock * 1.9))
   const speed = .85 + .65 * Math.cos(clock * 1.7) + boost * 4
@@ -96,7 +100,6 @@ function arc(points, color, power) {
 
 function lightning(phase) {
   if (phase > 1) return
-  const mobile = width <= 760
   const span = mobile ? width : height
   const points = []
   for (let i = 0; i <= 52; i++) {
@@ -108,31 +111,23 @@ function lightning(phase) {
       y: span * (1.13 - t * 1.29 + noise),
     })
   }
-  arc(points.slice(Math.max(0, Math.floor(phase * 86) - 34), Math.ceil(phase * 86)), '#9851ff', Math.sin(phase * Math.PI))
+  const head = phase * 86
+  const tail = Math.max(0, Math.floor(head) - 34)
+  arc(points.slice(tail, Math.ceil(head)), '#9851ff', Math.sin(phase * Math.PI))
 }
 
-function render(dt) {
-  ctx.clearRect(0, 0, width, height)
-  clock += dt
-  const boost = impact ? Math.max(0, 1 - (clock - impact.time) / .85) : 0
-  ctx.save()
-  if (!paused) {
-    warp(dt, boost)
-    lightning(clock % 2.6)
-    while (trail.length && clock - trail[0].time > .21) trail.shift()
-    if (trail.length > 1) arc(trail, '#ff147d', .85 * (1 - (clock - trail.at(-1).time) / .21))
-    if (boost) {
-      ctx.strokeStyle = '#ff4aad'
-      ctx.globalAlpha = boost
-      ctx.lineWidth = 1 + boost * 5
-      for (const radius of [150, 255, 270]) {
-        ctx.beginPath()
-        ctx.arc(impact.x, impact.y, radius * (1 - boost ** 3), 0, Math.PI * 2)
-        ctx.stroke()
-      }
-    }
+function drawImpact(boost) {
+  ctx.strokeStyle = '#ff4aad'
+  ctx.globalAlpha = boost
+  ctx.lineWidth = 1 + boost * 5
+  for (const radius of [150, 255, 270]) {
+    ctx.beginPath()
+    ctx.arc(impact.x, impact.y, radius * (1 - boost ** 3), 0, Math.PI * 2)
+    ctx.stroke()
   }
-  ctx.restore()
+}
+
+function drawSparks(dt) {
   for (let i = sparks.length - 1; i >= 0; i--) {
     const s = sparks[i]
     s.age += dt
@@ -149,7 +144,7 @@ function render(dt) {
       if (s.y < -10) s.y = height + 10
     }
     // Keep the copy clear even when the sparks pass over it.
-    const dim = width <= 760 ? s.y > width * .86 : s.x < width * .54 && s.y < height * .74
+    const dim = mobile ? s.y > width * .86 : s.x < width * .54 && s.y < height * .74
     ctx.globalAlpha = s.burst ? 1 - s.age / .65 : (dim ? .24 : .8) * (.7 + .3 * Math.sin(s.age * 4 + i))
     ctx.fillStyle = ctx.shadowColor = s.color
     ctx.shadowBlur = s.length > 7 ? 9 : 0
@@ -164,6 +159,22 @@ function render(dt) {
     ctx.fill()
     ctx.restore()
   }
+}
+
+function render(dt) {
+  ctx.clearRect(0, 0, width, height)
+  clock += dt
+  ctx.save()
+  if (!paused) {
+    const boost = impact ? Math.max(0, 1 - (clock - impact.time) / .85) : 0
+    warp(dt, boost)
+    lightning(clock % 2.6)
+    while (trail.length && clock - trail[0].time > .21) trail.shift()
+    if (trail.length > 1) arc(trail, '#ff147d', .85 * (1 - (clock - trail.at(-1).time) / .21))
+    if (boost) drawImpact(boost)
+  }
+  drawSparks(dt)
+  ctx.restore()
 }
 
 function tick(time) {
@@ -270,9 +281,13 @@ function route() {
   document.querySelector('#destination').textContent = offline ? 'Fallback model' : 'Primary model'
   document.querySelector('#model').textContent = offline ? fallback : primary
   outage.querySelector('span').textContent = offline ? 'Restore primary' : 'Take primary offline'
-  output.classList.add('routing')
+  if (!paused) output.classList.add('routing')
 }
-output.addEventListener('animationend', () => output.classList.remove('routing'))
+function finishRoute(event) {
+  if (event.animationName === 'route') output.classList.remove('routing')
+}
+output.addEventListener('animationend', finishRoute)
+output.addEventListener('animationcancel', finishRoute)
 roles.forEach(button => button.addEventListener('click', () => {
   role = button.dataset.role
   roles.forEach(item => item.setAttribute('aria-pressed', String(item === button)))
@@ -294,7 +309,7 @@ document.querySelectorAll('[data-copy]').forEach(button => button.addEventListen
     statusMessage.textContent = 'Copied to clipboard.'
   } catch {
     window.getSelection().selectAllChildren(command)
-    statusMessage.textContent = 'Command selected. Use your device’s Copy command.'
+    statusMessage.textContent = 'Text selected. Choose Copy on your device.'
   }
   feedbackTimer = setTimeout(() => { statusMessage.textContent = '' }, 3000)
 }))

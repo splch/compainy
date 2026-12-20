@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0a0619">
-  <meta name="description" content="Compainy is a model router for Pi. Configure your AI lineup for questions, builds, and code reviews, then let one virtual model handle the switching.">
+  <meta name="description" content="Compainy routes Pi prompts to the models you choose for questions, coding, and code review. Try the demo or set up compainy/auto.">
   <title>Compainy — AI Model Router for Pi</title>
   <link rel="icon" href="assets/mark.svg">
   <link rel="stylesheet" href="style.css">
@@ -41,10 +41,10 @@
       <div class="intro">
         <p class="eyebrow"><i></i>AI model router for Pi</p>
         <h1><img src="assets/title.svg" alt="Compainy"></h1>
-        <p class="tagline">One command. Multiple AI models. Compainy routes every prompt to the right model for the job.</p>
+        <p class="tagline">Compainy switches between your preferred models for questions, coding, and code review.</p>
         <div class="actions">
           <a class="button primary" href="#quickstart"><svg><use href="#bolt"/></svg>Get started</a>
-          <a class="button outline" href="#how"><svg><use href="#play"/></svg>Try demo</a>
+          <a class="button outline" href="#how"><svg><use href="#play"/></svg>Try the demo</a>
         </div>
       </div>
       <div class="hero-foot">
@@ -52,7 +52,7 @@
         <div class="effects">
           <button id="sound" type="button" aria-pressed="false">
             <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
-            Sound <span id="sound-state">off</span>
+            Sound <span id="sound-state" aria-hidden="true">off</span>
           </button>
           <button id="motion" type="button" aria-label="Pause animation" title="Pause animation">
             <svg class="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></svg>
@@ -65,8 +65,8 @@
       <div>
         <p class="eyebrow"><i></i>Routing demo</p>
         <h2 id="how-title">How it works</h2>
-        <p>You choose the models for three roles: ask, build, and review. A classifier matches each prompt to a role. Compainy then picks an available model from your list.</p>
-        <p>Try a sample task, then take the first model offline to see the fallback. This demo runs in your browser and sends no prompts.</p>
+        <p>A classifier assigns each prompt to a role: Ask, Build, or Review. Compainy picks an available model from that role’s list.</p>
+        <p>Choose a task, then take the primary model offline to see the fallback. The demo runs in your browser and sends no prompts.</p>
       </div>
       <div class="panel demo">
         <div class="roles" aria-label="Sample task" role="group">
@@ -87,16 +87,22 @@
       <div>
         <p class="eyebrow"><i></i>Get started</p>
         <h2 id="start-title">Quickstart</h2>
-        <p>Start with <a href="https://pi.dev/">Pi</a> and sign in to your model providers. Clone the repo and edit <a href="https://github.com/splch/compainy/blob/main/compainy.example.json">compainy.example.json</a> to use your model IDs and classifier.</p>
-        <p>Without a classifier, new prompts default to the ask route.</p>
+        <p>Install <a href="https://pi.dev/">Pi</a> and sign in to your model providers.</p>
+        <p>Clone the repo, then edit <a href="https://github.com/splch/compainy/blob/main/compainy.example.json">compainy.example.json</a>. List each role’s <code>provider/model</code> IDs in order of preference. Set the classifier ID or omit <code>classifier</code> to route new prompts to Ask.</p>
         <p class="notice"><strong>Use public sessions only.</strong> Pi shares session history and tools across providers.</p>
       </div>
       <div class="panel terminal">
-        <div class="step"><div>01 / Clone the repo<button type="button" data-copy="clone"><svg><use href="#copy"/></svg>Copy</button></div>
+        <div class="step">
+          <div>01 / Clone the repo
+            <button type="button" data-copy="clone" aria-label="Copy clone commands"><svg><use href="#copy"/></svg>Copy</button>
+          </div>
           <pre><code id="clone">git clone https://github.com/splch/compainy.git
 cd compainy</code></pre>
         </div>
-        <div class="step"><div>02 / Run after setup<button type="button" data-copy="run"><svg><use href="#copy"/></svg>Copy</button></div>
+        <div class="step">
+          <div>02 / Start Pi
+            <button type="button" data-copy="run" aria-label="Copy Pi command"><svg><use href="#copy"/></svg>Copy</button>
+          </div>
           <pre><code id="run">pi -e ./router.ts --model compainy/auto \
   --compainy-config ./compainy.example.json</code></pre>
         </div>
