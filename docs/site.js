@@ -14,10 +14,10 @@ const colors = ['#ff277f', '#ff65b3', '#a681ff', '#fcf0ff']
 function spark(x, y, burst = false) {
   const size = Math.random() ** 3
   const angle = burst ? Math.random() * Math.PI * 2 : -.66 + Math.random() * .18
-  const speed = burst ? 180 + Math.random() * 640 : 38 + size * 190
+  const speed = burst ? 300 + Math.random() * 1080 : 85 + size * 410
   return {
     x, y, angle, speed, burst,
-    length: burst ? 5 + size * 22 : 2 + size * 15,
+    length: burst ? 8 + size * 44 : 3 + size * 29,
     color: colors[Math.floor(Math.random() * colors.length)],
     age: 0,
   }
@@ -37,8 +37,102 @@ function resize() {
   render(0)
 }
 
+// Perspective streaks accelerate away from a moving vanishing point.
+const stars = Array.from({ length: 175 }, () => ({
+  angle: Math.random() * Math.PI * 2,
+  depth: Math.random(),
+  speed: .25 + Math.random() * .72,
+  color: colors[Math.floor(Math.random() * colors.length)],
+}))
+let clock = 0
+let impact
+const trail = []
+
+function warp(dt, boost) {
+  const mobile = width <= 760
+  const x = width * ((mobile ? .51 : .68) + .05 * Math.sin(clock * 1.6))
+  const y = mobile ? width * .61 : height * (.56 + .08 * Math.cos(clock * 1.9))
+  const speed = .85 + .65 * Math.cos(clock * 1.7) + boost * 4
+  ctx.save()
+  ctx.translate(x, y)
+  ctx.globalCompositeOperation = 'lighter'
+  for (const star of stars) {
+    star.depth = (star.depth + star.speed * dt * speed) % 1
+    const distance = star.depth ** 3
+    const dx = Math.cos(star.angle) * width
+    const dy = Math.sin(star.angle) * (mobile ? width : height)
+    const end = .16 + distance
+    const tail = end - distance * speed * .19
+    const nearText = mobile ? dy > 0 : dx < 0 && Math.abs(dy) < height * .6
+    ctx.globalAlpha = Math.min(1, distance * 2.5) * (nearText ? .17 : .7)
+    ctx.strokeStyle = star.color
+    ctx.lineWidth = .6 + distance * 3
+    ctx.beginPath()
+    ctx.moveTo(dx * tail, dy * tail)
+    ctx.lineTo(dx * end, dy * end)
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
+// A traveling electrical discharge with a bright core and a wide neon halo.
+function arc(points, color, power) {
+  ctx.beginPath()
+  for (const point of points) ctx.lineTo(point.x, point.y)
+  ctx.strokeStyle = color
+  ctx.globalAlpha = power * .24
+  ctx.lineWidth = 10
+  ctx.shadowColor = color
+  ctx.shadowBlur = 16
+  ctx.stroke()
+  ctx.shadowBlur = 0
+  ctx.globalAlpha = power
+  ctx.lineWidth = 4
+  ctx.stroke()
+  ctx.strokeStyle = '#fff'
+  ctx.lineWidth = 1.4
+  ctx.stroke()
+}
+
+function lightning(phase) {
+  if (phase > 1) return
+  const mobile = width <= 760
+  const span = mobile ? width : height
+  const points = []
+  for (let i = 0; i <= 52; i++) {
+    const t = i / 52
+    const noise = Math.sin(i * 41 + clock * 7) * .019 + Math.sin(i * 75.8 - clock * 5) * .032
+    const bend = .06 * Math.sin(t * 17 + phase * 8) + noise
+    points.push({
+      x: width * (mobile ? -.18 + t * .64 + bend : .34 + t * .49 + bend * .56),
+      y: span * (1.13 - t * 1.29 + noise),
+    })
+  }
+  arc(points.slice(Math.max(0, Math.floor(phase * 86) - 34), Math.ceil(phase * 86)), '#9851ff', Math.sin(phase * Math.PI))
+}
+
 function render(dt) {
   ctx.clearRect(0, 0, width, height)
+  clock += dt
+  const boost = impact ? Math.max(0, 1 - (clock - impact.time) / .85) : 0
+  ctx.save()
+  if (!paused) {
+    warp(dt, boost)
+    lightning(clock % 2.6)
+    while (trail.length && clock - trail[0].time > .21) trail.shift()
+    if (trail.length > 1) arc(trail, '#ff147d', .85 * (1 - (clock - trail.at(-1).time) / .21))
+    if (boost) {
+      ctx.strokeStyle = '#ff4aad'
+      ctx.globalAlpha = boost
+      ctx.lineWidth = 1 + boost * 5
+      for (const radius of [150, 255, 270]) {
+        ctx.beginPath()
+        ctx.arc(impact.x, impact.y, radius * (1 - boost ** 3), 0, Math.PI * 2)
+        ctx.stroke()
+      }
+    }
+  }
+  ctx.restore()
   for (let i = sparks.length - 1; i >= 0; i--) {
     const s = sparks[i]
     s.age += dt
@@ -55,7 +149,7 @@ function render(dt) {
       if (s.y < -10) s.y = height + 10
     }
     // Keep the copy clear even when the sparks pass over it.
-    const dim = s.x < width * .54 && s.y < height * .74
+    const dim = width <= 760 ? s.y > width * .86 : s.x < width * .54 && s.y < height * .74
     ctx.globalAlpha = s.burst ? 1 - s.age / .65 : (dim ? .24 : .8) * (.7 + .3 * Math.sin(s.age * 4 + i))
     ctx.fillStyle = ctx.shadowColor = s.color
     ctx.shadowBlur = s.length > 7 ? 9 : 0
@@ -84,6 +178,12 @@ function updateMotion() {
   motion.title = paused ? 'Play animation' : 'Pause animation'
   motion.setAttribute('aria-label', motion.title)
   cancelAnimationFrame(frame)
+  if (paused && width) {
+    impact = undefined
+    trail.length = 0
+    while (sparks.at(-1)?.burst) sparks.pop()
+    render(0)
+  }
   if (visible && !paused) {
     previousTime = performance.now()
     frame = requestAnimationFrame(tick)
@@ -105,13 +205,21 @@ motion.addEventListener('click', () => {
 })
 hero.addEventListener('pointermove', event => {
   if (paused || event.pointerType !== 'mouse') return
-  hero.style.setProperty('--x', `${(event.clientX / width - .5) * 1.7}%`)
-  hero.style.setProperty('--y', `${(event.pageY / height - .5) * 1.7}%`)
+  hero.style.setProperty('--x', `${(event.clientX / width - .5) * 3}%`)
+  hero.style.setProperty('--y', `${(event.pageY / height - .5) * 3}%`)
+  trail.push({ x: event.clientX, y: event.pageY, time: clock })
+  if (trail.length > 18) trail.shift()
 })
 hero.addEventListener('pointerdown', event => {
   if (paused || event.target.closest('button')) return
-  for (let i = 0; i < 28; i++) sparks.push(spark(event.clientX, event.pageY, true))
+  impact = { x: event.clientX, y: event.pageY, time: clock }
+  for (let i = 0; i < 55; i++) sparks.push(spark(impact.x, impact.y, true))
 })
+
+const sections = new IntersectionObserver(entries => {
+  for (const entry of entries) entry.target.classList.toggle('enter', entry.isIntersecting && !paused)
+}, { threshold: .12 })
+document.querySelectorAll('.content').forEach(section => sections.observe(section))
 
 // Opt-in arcade cues. No samples or background audio.
 const sound = document.querySelector('#sound')
