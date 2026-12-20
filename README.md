@@ -10,6 +10,8 @@ Set your models and classifier in [compainy.example.json](compainy.example.json)
 pi -e ./router.ts --model compainy/auto --compainy-config ./compainy.example.json
 ```
 
+Run [`/skill:review-models`](.agents/skills/review-models/SKILL.md) here to have your models debate replacements.
+
 ## How it works
 
 ```mermaid

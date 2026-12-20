@@ -9,12 +9,12 @@ import compainy from "./router.ts"
 const model = (provider, id) => ({ provider, id, input: ["text"], contextWindow: 128_000 })
 const ask = model("antigravity", "gemini-4-neon")
 const build = model("openai-codex", "gpt-6.3-astra")
-const review = { ...model("claude-code-cli", "fable"), input: ["text", "image"], contextWindow: 256_000 }
+const fallback = { ...model("claude-code-cli", "fable"), input: ["text", "image"], contextWindow: 256_000 }
 const user = content => ({ role: "user", content })
 
 const example = join(import.meta.dirname, "compainy.example.json")
 
-function setup(models = [ask, build, review], options = { flag: example }) {
+function setup(models = [ask, build, fallback], options = { flag: example }) {
   const calls = []
   let route, messageEnd
   compainy({
@@ -124,7 +124,8 @@ test("classifier input keeps the final instruction and omits private output", as
     user([{ type: "text", text: prompt }]),
   ]
   const result = await run({ messages, state, role: "review", effort: "low" })
-  assert.equal(result.model.id, review.id)
+  assert.equal(result.model.id, build.id)
+  assert.equal(result.state.role, "review")
   assert.equal(result.thinkingLevel, "low")
   const input = JSON.stringify(calls.at(-1).input)
   assert.match(input, /review this patch/)
@@ -153,13 +154,13 @@ test("a warm cache favors the current role in close calls", async () => {
   const { state, ...previous } = await run()
   function choose(cacheRead, ageMs, score) {
     const last = { role: "assistant", timestamp: Date.now() - ageMs, usage: { cacheRead, cacheWrite: 0 } }
-    const probabilities = { review: score, build: 1 - score }
-    return pick({ previous, state, role: "review", probabilities, messages: [last, user("Check it")] })
+    const probabilities = { ask: score, build: 1 - score }
+    return pick({ previous, state, role: "ask", probabilities, messages: [last, user("Explain it")] })
   }
   assert.equal(await choose(50_000, 0, 0.51), build.id)
-  assert.equal(await choose(50_000, 0, 0.9), review.id)
-  assert.equal(await choose(50_000, 3_600_000, 0.51), review.id)
-  assert.equal(await choose(0, 0, 0.51), review.id)
+  assert.equal(await choose(50_000, 0, 0.9), ask.id)
+  assert.equal(await choose(50_000, 3_600_000, 0.51), ask.id)
+  assert.equal(await choose(0, 0, 0.51), ask.id)
 })
 
 test("tool loops, follow-ups, and transient retries stay on the current model", async () => {
@@ -187,10 +188,10 @@ test("a rate limit diverts requests for one minute", async t => {
 
   const { state, ...previous } = await run({ effort: "low" })
   const failed = { ...previous, message: { errorMessage: "429 rate limit" } }
-  const fallback = await run({ reason: "retry", state, failed })
-  assert.equal(fallback.model.id, review.id)
-  assert.equal(fallback.thinkingLevel, previous.thinkingLevel)
-  assert.equal(await pick(), review.id)
+  const retry = await run({ reason: "retry", state, failed })
+  assert.equal(retry.model.id, fallback.id)
+  assert.equal(retry.thinkingLevel, previous.thinkingLevel)
+  assert.equal(await pick(), fallback.id)
   assert.notEqual(await pick({ reason: "direct", previous }), previous.model.id)
 
   t.mock.timers.tick(60_000)
@@ -202,7 +203,7 @@ test("a successful response clears the cooldown early", async () => {
   const { state, ...previous } = await run()
   const message = { role: "assistant", provider: build.provider, model: build.id }
   messageEnd({ message: { ...message, stopReason: "error", errorMessage: "insufficient credits" } })
-  assert.equal(await pick({ previous, state }), review.id)
+  assert.equal(await pick({ previous, state }), fallback.id)
   assert.equal(await pick({ reason: "continuation", previous, state }), build.id)
   messageEnd({ message: { ...message, stopReason: "stop" } })
   assert.equal(await pick(), build.id)
@@ -210,8 +211,10 @@ test("a successful response clears the cooldown early", async () => {
 
 test("vision and context preferences never empty the pool", async () => {
   const { pick } = setup()
-  assert.equal(await pick({ messages: [user([{ type: "image" }])] }), review.id)
-  assert.equal(await pick({ tokens: 150_000 }), review.id)
+  assert.equal(await pick({ messages: [user([{ type: "image" }])] }), ask.id)
+  assert.equal(await pick({ messages: [user([{ type: "text", text: "Build this" }, { type: "image" }])] }), fallback.id)
+  assert.equal(await pick({ tokens: 150_000 }), fallback.id)
   assert.equal(await setup([build]).pick({ tokens: 150_000 }), build.id)
-  await assert.rejects(setup([ask]).pick())
+  assert.equal(await setup([ask]).pick(), ask.id)
+  await assert.rejects(setup([]).pick(), /No available provider for build/)
 })
