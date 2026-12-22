@@ -7,24 +7,26 @@ import test from "node:test"
 import compainy from "./router.ts"
 
 const model = (provider, id) => ({ provider, id, input: ["text"], contextWindow: 128_000 })
-const ask = model("antigravity", "gemini-4-neon")
-const build = model("openai-codex", "gpt-6.3-astra")
+const general = model("claude-code-cli", "opus")
+const review = model("openai-codex", "gpt-6.3-astra")
 const fallback = { ...model("claude-code-cli", "fable"), input: ["text", "image"], contextWindow: 256_000 }
 const user = content => ({ role: "user", content })
 
 const example = join(import.meta.dirname, "compainy.example.json")
 
-function setup(models = [ask, build, fallback], options = { flag: example }) {
+function setup(models = [general, review, fallback], options = { flag: example }) {
   const calls = []
-  let route, messageEnd
+  const handlers = {}
+  let route
+  const messageEnd = event => handlers.message_end(event)
   compainy({
     registerFlag(name) { assert.equal(name, "compainy-config") },
     getFlag() { return options.flag },
     registerVirtualModel(definition) { route = definition.route },
-    on(event, handler) { if (event === "message_end") messageEnd = handler },
+    on(event, handler) { handlers[event] = handler },
   })
 
-  function run({ role = "build", effort = "medium", probabilities = {}, tokens, ...request } = {}) {
+  function run({ role = "review", effort = "medium", probabilities = {}, tokens, ...request } = {}) {
     const modelRegistry = {
       getAvailable: () => models,
       findOfType: (type, provider, id) => ({ type, provider, id }),
@@ -47,7 +49,7 @@ function setup(models = [ask, build, fallback], options = { flag: example }) {
     return route({ reason: "user", messages: [user("Change it")], thinkingLevel: "high", ...request }, ctx)
   }
   const pick = async request => (await run(request)).model.id
-  return { run, pick, calls, messageEnd }
+  return { run, pick, calls, messageEnd, handlers }
 }
 
 function workspace(t) {
@@ -57,13 +59,13 @@ function workspace(t) {
 }
 
 const config = (primary, classifier, code = "custom/code") => JSON.stringify({ classifier, routes: {
-  ask: [primary], build: [code], review: ["custom/check"],
+  general: [primary], review: [code],
 } })
 
-function setupWith(t, settings) {
+function setupWith(t, settings, models) {
   const flag = join(workspace(t), "compainy.json")
   writeFileSync(flag, JSON.stringify({ ...JSON.parse(readFileSync(example, "utf8")), ...settings }))
-  return setup(undefined, { flag })
+  return setup(models, { flag })
 }
 
 test("config precedence respects project trust", async t => {
@@ -106,7 +108,7 @@ test("config errors name the file and clear after repair", async t => {
   await assert.rejects(run(), /bad\.json.*ENOENT/)
   for (const [text, error] of [
     ["private input", /bad\.json: Invalid JSON$/],
-    ["{}", /bad\.json: missing routes\.ask/],
+    ["{}", /bad\.json: missing routes\.general/],
     ['{ "route": {} }', /bad\.json: unknown setting route/],
   ]) {
     writeFileSync(flag, text)
@@ -118,7 +120,7 @@ test("config errors name the file and clear after repair", async t => {
 
 test("classifier input keeps the final instruction and omits private output", async () => {
   const { run, calls } = setup()
-  const { state } = await run()
+  const { state } = await run({ role: "general" })
   const prompt = "x".repeat(100_000) + "review this patch"
   const messages = [
     user("Build it"),
@@ -127,7 +129,7 @@ test("classifier input keeps the final instruction and omits private output", as
     user([{ type: "text", text: prompt }]),
   ]
   const result = await run({ messages, state, role: "review", effort: "low" })
-  assert.equal(result.model.id, build.id)
+  assert.equal(result.model.id, review.id)
   assert.equal(result.state.role, "review")
   assert.equal(result.thinkingLevel, "low")
   const input = JSON.stringify(calls.at(-1).input)
@@ -147,23 +149,27 @@ test("the user's thinking level caps effort", async () => {
 test("routing survives classifier errors and honors cancellation", async () => {
   const { run, pick } = setup()
   const { state } = await run()
-  assert.equal(await pick({ role: null }), ask.id)
-  assert.equal(await pick({ state, role: "constructor" }), build.id)
+  assert.equal(await pick({ role: null }), general.id)
+  assert.equal(await pick({ state, role: "constructor" }), review.id)
   await assert.rejects(run({ role: null, signal: AbortSignal.abort() }), { name: "AbortError" })
 })
 
-test("a warm cache favors the current role in close calls", async () => {
-  const { run, pick } = setup()
+test("a warm cache favors the current role in close calls", async t => {
+  const models = [general, review, fallback]
+  const { run, pick } = setupWith(t, { cachePoints: 20 }, models)
   const { state, ...previous } = await run()
   function choose(cacheRead, ageMs, score) {
     const last = { role: "assistant", timestamp: Date.now() - ageMs, usage: { cacheRead, cacheWrite: 0 } }
-    const probabilities = { ask: score, build: 1 - score }
-    return pick({ previous, state, role: "ask", probabilities, messages: [last, user("Explain it")] })
+    const probabilities = { general: score, review: 1 - score }
+    return pick({ previous, state, role: "general", probabilities, messages: [last, user("Explain it")] })
   }
-  assert.equal(await choose(50_000, 0, 0.51), build.id)
-  assert.equal(await choose(50_000, 0, 0.9), ask.id)
-  assert.equal(await choose(50_000, 3_600_000, 0.51), ask.id)
-  assert.equal(await choose(0, 0, 0.51), ask.id)
+  assert.equal(await choose(50_000, 0, 0.51), review.id)
+  assert.equal(await choose(50_000, 0, 0.9), general.id)
+  assert.equal(await choose(50_000, 3_600_000, 0.51), general.id)
+  assert.equal(await choose(0, 0, 0.51), general.id)
+  assert.equal(await setup(models).pick({ previous, state, role: "general", probabilities: { general: 0.51, review: 0.49 }, messages: [{ role: "assistant", timestamp: Date.now(), usage: { cacheRead: 50_000, cacheWrite: 0 } }, user("Explain it")] }), general.id)
+  models.splice(models.indexOf(review), 1)
+  assert.equal(await choose(50_000, 0, 0.51), general.id)
 })
 
 test("tool loops, follow-ups, and transient retries stay on the current model", async () => {
@@ -172,7 +178,7 @@ test("tool loops, follow-ups, and transient retries stay on the current model", 
   const failed = { ...previous, message: { errorMessage: "connection reset" } }
   for (const request of [
     { reason: "continuation", previous, tokens: 150_000 },
-    { messages: [user("Go ahead!")], previous, role: "ask" },
+    { messages: [user("Go ahead!")], previous, role: "general" },
     { reason: "retry", failed },
   ]) {
     const result = await run({ state, ...request })
@@ -204,28 +210,28 @@ test("a rate limit diverts requests for one minute", async t => {
 test("a successful response clears the cooldown early", async () => {
   const { run, pick, messageEnd } = setup()
   const { state, ...previous } = await run()
-  const message = { role: "assistant", provider: build.provider, model: build.id }
+  const message = { role: "assistant", content: [], provider: review.provider, model: review.id }
   messageEnd({ message: { ...message, stopReason: "error", errorMessage: "insufficient credits" } })
   assert.equal(await pick({ previous, state }), fallback.id)
-  assert.equal(await pick({ reason: "continuation", previous, state }), build.id)
+  assert.equal(await pick({ reason: "continuation", previous, state }), review.id)
   messageEnd({ message: { ...message, stopReason: "stop" } })
-  assert.equal(await pick(), build.id)
+  assert.equal(await pick(), review.id)
 })
 
 test("vision and context preferences never empty the pool", async () => {
   const { pick } = setup()
-  assert.equal(await pick({ messages: [user([{ type: "image" }])] }), ask.id)
+  assert.equal(await pick({ messages: [user([{ type: "image" }])] }), general.id)
   assert.equal(await pick({ messages: [user([{ type: "text", text: "Build this" }, { type: "image" }])] }), fallback.id)
   assert.equal(await pick({ tokens: 150_000 }), fallback.id)
-  assert.equal(await setup([build]).pick({ tokens: 150_000 }), build.id)
-  assert.equal(await setup([ask]).pick(), ask.id)
-  await assert.rejects(setup([]).pick(), /No available provider for build/)
+  assert.equal(await setup([review]).pick({ tokens: 150_000 }), review.id)
+  assert.equal(await setup([fallback]).pick(), fallback.id)
+  await assert.rejects(setup([]).pick(), /No available provider for review/)
 })
 
 test("custom roles and settings override the defaults", async t => {
   const { run, pick, calls, messageEnd } = setupWith(t, {
     defaultRole: "docs",
-    routes: { docs: ["claude-code-cli/fable"], build: ["openai-codex/gpt-6.3-astra", "claude-code-cli/fable"] },
+    routes: { docs: ["claude-code-cli/fable"], review: ["openai-codex/gpt-6.3-astra", "claude-code-cli/fable"] },
     roles: { docs: "Write docs." },
     effort: { off: "Trivial.", high: "Hard." },
     followUp: "^onward$",
@@ -235,10 +241,10 @@ test("custom roles and settings override the defaults", async t => {
   })
   t.mock.timers.enable({ apis: ["Date"] })
   const { state, ...previous } = await run({ effort: "off" })
-  assert.equal(previous.model.id, build.id)
+  assert.equal(previous.model.id, review.id)
   assert.equal(previous.thinkingLevel, "off")
   const { role, effort } = calls[0].input.questions
-  assert.deepEqual(role.criteria, { docs: "Write docs.", build: "Write code, edit files, test, or run commands." })
+  assert.deepEqual(role.criteria, { docs: "Write docs.", review: "Judge existing code, a diff, or a pull request and report problems, without being asked to fix them." })
   assert.deepEqual(effort.criteria, { off: "Trivial.", high: "Hard." })
   assert.equal(await pick({ role: null }), fallback.id)
 
@@ -252,11 +258,77 @@ test("custom roles and settings override the defaults", async t => {
   assert.equal(direct.model.id, fallback.id)
   assert.equal(direct.thinkingLevel, "medium")
 
-  const message = { role: "assistant", provider: build.provider, model: build.id, stopReason: "error" }
+  const message = { role: "assistant", content: [], provider: review.provider, model: review.id, stopReason: "error" }
   messageEnd({ message: { ...message, errorMessage: "429" } })
-  assert.equal(await pick(), build.id)
+  assert.equal(await pick(), review.id)
   messageEnd({ message: { ...message, errorMessage: "I'm a TEAPOT" } })
   assert.equal(await pick(), fallback.id)
   t.mock.timers.tick(5_000)
-  assert.equal(await pick(), build.id)
+  assert.equal(await pick(), review.id)
+})
+
+const edit = { message: { role: "toolResult", toolName: "edit" } }
+const says = text => ({ message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] } })
+const settle = ({ handlers }, outcome = "completed", provider = "compainy") =>
+  handlers.agent_before_settle({ outcome, entries: [] }, { model: { provider } })
+
+test("another provider checks edited work, and the original model fixes it", async () => {
+  const s = setup()
+  s.handlers.input({ source: "interactive" })
+  const { state, ...previous } = await s.run({ role: "general" })
+  s.messageEnd(edit)
+  s.messageEnd(says("Done"))
+  const check = settle(s)
+  assert.equal(check.continue, true)
+  assert.match(check.entries[0].content, /^Check the work/)
+
+  const reviewer = await s.run({ reason: "continuation", state, previous })
+  assert.equal(reviewer.model.id, review.id)
+  assert.equal(reviewer.thinkingLevel, "high")
+  assert.equal(reviewer.state, state)
+  const during = { reason: "continuation", state, previous: { model: reviewer.model, thinkingLevel: "high" } }
+  assert.equal(await s.pick(during), review.id)
+  const failed = { ...during.previous, message: { errorMessage: "429" } }
+  assert.equal(await s.pick({ reason: "retry", state, failed }), fallback.id)
+
+  s.messageEnd(says("1. It loses cents."))
+  assert.match(settle(s).entries[0].content, /^Verify each problem/)
+  assert.equal(await s.pick(during), general.id)
+  s.messageEnd(edit)
+  s.messageEnd(says("Fixed"))
+  assert.equal(settle(s), undefined)
+  assert.equal(s.calls.length, 1)
+})
+
+test("checks stop when work passes and skip work that doesn't need them", async () => {
+  const s = setup()
+  const work = async (effort, message = edit) => {
+    s.handlers.input({ source: "interactive" })
+    await s.run({ role: "general", effort })
+    s.messageEnd(message)
+  }
+  await work("medium")
+  assert.ok(settle(s))
+  s.messageEnd(says("**No problems found.** Added a toggle."))
+  assert.equal(settle(s), undefined)
+  await work("low")
+  assert.equal(settle(s), undefined)
+  await work("high", { message: { ...edit.message, isError: true } })
+  assert.equal(settle(s), undefined)
+  await work("high", { message: { ...edit.message, toolName: "read" } })
+  assert.equal(settle(s), undefined)
+  await work("high")
+  assert.equal(settle(s, "aborted"), undefined)
+  assert.equal(settle(s, "completed", "openai-codex"), undefined)
+  assert.ok(settle(s))
+})
+
+test("a provider never reviews its own work while another is available", async () => {
+  const { run, pick } = setup([review, fallback])
+  const { state, ...previous } = await run({ role: "general" })
+  assert.equal(previous.model.id, review.id)
+  const first = await run({ role: "review", state, previous })
+  assert.equal(first.model.id, fallback.id)
+  assert.equal(await pick({ role: "review", state: first.state, previous: first }), fallback.id)
+  assert.equal(await setup([review]).pick({ role: "review", state, previous }), review.id)
 })

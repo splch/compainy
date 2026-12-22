@@ -11,19 +11,18 @@ import type { ExtensionAPI, ExtensionContext, ModelRegistry, ModelRouteRequest }
 const defaults = {
   routes: {} as Record<string, string[]>, // Models for each role, in order of preference
   classifier: "", // Picks the role and effort. Without one, new prompts go to defaultRole.
-  defaultRole: "ask",
-  roles: {
-    ask: "Chat, answer questions, explain, research, or plan.",
-    build: "Write code, edit files, test, or run commands.",
-    review: "Review changes or find bugs.",
+  defaultRole: "general",
+  roles: { // Add one only where a different model does better.
+    general: "Answer, explain, research, plan, write or change code, debug, test, or run commands.",
+    review: "Judge existing code, a diff, or a pull request and report problems, without being asked to fix them.",
   } as Record<string, string>,
   effort: { // Levels: off, low, medium, high
-    low: "Simple lookup, explanation, or mechanical change.",
-    medium: "Routine multistep work, implementation, or review.",
-    high: "Difficult debugging, design, complex reasoning, or high-stakes changes.",
+    low: "Quick answer or mechanical change with an obvious result, such as a fact, definition, greeting, rename, or command.",
+    medium: "Several steps or some judgment, such as a typical feature, clear bug, code walkthrough, comparison, or web research.",
+    high: "Any review of code or changes, or work that is hard to get right, such as an unknown or intermittent cause, concurrency, security, a proof, architecture, a migration, or a large rewrite.",
   } as Record<string, string>,
-  roleQuestion: "Match the latest prompt to a role. Use history only to resolve references.",
-  effortQuestion: "How much reasoning does this prompt need?",
+  roleQuestion: "What does the latest `prompt` ask for? Use `previousRole`, `prior`, and `tools` only to resolve references.",
+  effortQuestion: "How much reasoning does the latest `prompt` need?",
 
   // What the classifier sees
   promptHead: 12_000, // Characters
@@ -31,11 +30,20 @@ const defaults = {
   priorPrompt: 300,
   toolNames: 4,
 
+  // After a run edits files at medium effort or above, another provider's model checks the work.
+  // The original model then fixes the real problems.
+  checks: 1, // Rounds per prompt. 0 turns this off.
+  checkRole: "review",
+  editTools: ["edit", "write"],
+  checkPrompt: "Check the work above against my request. Don't trust its claims: read the changed files and run the relevant tests. Look for missed requirements, wrong assumptions, bugs, and broken existing behavior. Don't edit files. List each problem with evidence. If there are none, reply `No problems found.` and sum up the change in a sentence.",
+  fixPrompt: "Verify each problem reported above. Fix the real ones and run the relevant tests. Then sum up the finished work, and say which reports you rejected and why.",
+  checkPassed: "^\\W*no problems found",
+
   // Prompts that keep the current role, model, and effort
   followUp: "^(yes|yep|ok(ay)?|sure|continue|proceed|go (ahead|on)|do (it|that)|keep going|next|again)( please)?[.!?]*$",
 
-  // Once cacheTokens are cached, switching roles takes a lead of cachePoints.
-  cachePoints: 20,
+  // Once cacheTokens are cached, switching roles takes a lead of cachePoints. 0 puts quality first.
+  cachePoints: 0,
   cacheTokens: 32_000,
   cacheSeconds: 300, // For models that don't report a cache lifetime
 
@@ -49,7 +57,8 @@ const defaults = {
 }
 
 type Config = typeof defaults
-type Request = ModelRouteRequest<{ role: string, key: string }>
+type State = { role: string, key: string, maker?: string } // maker: the last model used outside checkRole
+type Request = ModelRouteRequest<State>
 const trace = debuglog("compainy")
 const levels = ["off", "low", "medium", "high"] as const
 const id = (m: Request["model"]) => `${m.provider}/${m.id}`
@@ -130,15 +139,45 @@ export default function (pi: ExtensionAPI) {
     return true
   }
 
+  let step: "work" | "check" | "fix" = "work"
+  let moved = false // The step changed since the last request.
+  let edited = false
+  let rounds = 0
+  let level = "off" // Effort of the work
+  let reply = ""
+  pi.on("input", ({ source }) => {
+    if (source === "extension") return
+    step = "work"
+    moved = edited = false
+    rounds = 0
+  })
+  pi.on("agent_before_settle", ({ outcome, entries }, ctx) => {
+    if (outcome !== "completed" || ctx.model?.provider !== "compainy") return
+    if (step === "check") {
+      step = new RegExp(config.checkPassed, "i").test(reply) ? "work" : "fix"
+      if (step === "work") return
+    } else {
+      if (!edited || rounds >= config.checks || !config.routes[config.checkRole] || level === "off" || level === "low") return
+      step = "check"
+      rounds++
+    }
+    moved = true
+    edited = false
+    const content = step === "check" ? config.checkPrompt : config.fixPrompt
+    return { entries: [...entries, { type: "custom_message", customType: `compainy-${step}`, content, display: true }], continue: true }
+  })
+
   // Catch failures Pi won't retry, such as exhausted credits.
   pi.on("message_end", ({ message: m }) => {
+    if (m.role === "toolResult" && !m.isError && config.editTools.includes(m.toolName)) edited = true
     if (m.role !== "assistant") return
+    reply = m.content.filter(b => b.type === "text").map(b => b.text).join("\n")
     const key = `${m.provider}/${m.model}`
     if (m.stopReason === "error") coolDown(key, m.errorMessage)
     if (m.stopReason === "stop" || m.stopReason === "toolUse") blockedUntil.delete(key)
   })
 
-  pi.registerVirtualModel<{ role: string, key: string }>({
+  pi.registerVirtualModel<State>({
     provider: "compainy", id: "auto", name: "Compainy", thinkingLevels: levels,
     async route(request, ctx) {
       config = loadConfig(ctx, pi.getFlag("compainy-config") as string | undefined)
@@ -148,28 +187,32 @@ export default function (pi: ExtensionAPI) {
       const choice = await classify({ ...request, state }, ctx.modelRegistry, config)
       request.signal?.throwIfAborted()
 
+      const available = ctx.modelRegistry.getAvailable()
+      const find = (key?: string) => available.find(m => id(m) === key)
       const direct = reason === "direct"
+      const checking = !direct && step === "check"
+      const handoff = !direct && moved
+      if (handoff) moved = false
       const prev = previous && id(previous.model)
-      let role = state?.role ?? config.defaultRole
-      let preferred = direct ? prev : state?.key
+      const maker = state?.role === config.checkRole ? state.maker : state?.key
+      let role = checking ? config.checkRole : state?.role ?? config.defaultRole
+      let preferred = direct ? prev : checking ? undefined : state?.key
       if (choice) {
         const { role: next, scores } = choice
-        const canStay = prev && prev === preferred && prev !== routes[next][0] && healthy(prev)
+        const canStay = prev && prev === preferred && prev !== routes[next][0] && find(prev) && healthy(prev)
         if (!canStay || next === role || !scores || scores[next] - scores[role] >= cacheMargin(request, config)) {
           role = next
           preferred = undefined
         }
       }
 
-      const available = ctx.modelRegistry.getAvailable()
-      const find = (key?: string) => available.find(m => id(m) === key)
       const routed = Object.values(routes).flat()
       const targets = !direct ? routes[role] : config.directModels.length ? config.directModels : routed
 
       // Keep tool loops and transient retries on the same model.
       const failedId = failed && id(failed.model)
       const blocked = failedId && coolDown(failedId, failed.message.errorMessage)
-      const lock = reason === "continuation" ? prev : blocked ? undefined : failedId
+      const lock = reason === "continuation" ? !handoff && prev : !blocked && failedId
       const locked = lock && routed.includes(lock) && find(lock)
       let pool = locked ? [locked] : targets.map(find).filter(m => m !== undefined)
       if (!pool.length) throw Error(`No available provider for ${direct ? reason : role} (${targets.join(", ")})`)
@@ -180,6 +223,7 @@ export default function (pi: ExtensionAPI) {
         if (matches.length) pool = matches
       }
       prefer(m => healthy(id(m)))
+      if (maker && !direct && role === config.checkRole) prefer(m => m.provider !== maker.split("/")[0])
       if (messages.some(m => Array.isArray(m.content) && m.content.some(b => b.type === "image"))) {
         prefer(m => m.input.includes("image"))
       }
@@ -188,12 +232,13 @@ export default function (pi: ExtensionAPI) {
       const model = pool.find(m => id(m) === preferred) ?? pool[0]
 
       const prior = failed?.thinkingLevel ?? previous?.thinkingLevel
-      const effort = direct ? config.directThinking : choice === null ? prior : choice?.effort
+      const effort = direct ? config.directThinking : checking ? "high" : choice === null ? prior : choice?.effort
       const thinkingLevel = levels.find(level => level === effort || level === ceiling) ?? ceiling
       const key = id(model)
-      trace("%j", { reason, prev, choice, role, failedId, key, thinkingLevel })
-      const unchanged = !targets.includes(key) || (state?.role === role && state.key === key)
-      return { model, thinkingLevel, state: unchanged ? state : { role, key } }
+      if (!direct && step === "work") level = thinkingLevel
+      trace("%j", { reason, step, prev, choice, role, failedId, key, thinkingLevel })
+      const unchanged = checking || !targets.includes(key) || (state?.role === role && state.key === key)
+      return { model, thinkingLevel, state: unchanged ? state : { role, key, maker: role === config.checkRole ? maker : key } }
     },
   })
 }

@@ -1,8 +1,7 @@
 {
-  "classifier": "openrouter/google/gemini-decision-2",
+  "classifier": "openrouter/typesafe/jev-1.16",
   "routes": {
-    "ask": ["antigravity/gemini-4-neon", "openai-codex/gpt-6.3-astra", "claude-code-cli/opus"],
-    "build": ["openai-codex/gpt-6.3-astra", "claude-code-cli/fable", "antigravity/gemini-4-neon"],
-    "review": ["openai-codex/gpt-6.3-astra", "claude-code-cli/fable", "antigravity/gemini-4-neon"]
+    "general": ["claude-code-cli/opus", "openai-codex/gpt-6.3-astra", "antigravity/gemini-4-neon"],
+    "review": ["openai-codex/gpt-6.3-astra", "antigravity/gemini-4-neon", "claude-code-cli/fable"]
   }
 }

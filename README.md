@@ -1,6 +1,6 @@
 # Compainy
 
-Compainy routes [Pi](https://pi.dev/) prompts to your preferred models for questions, coding, and code review.
+Compainy has one model do the work in [Pi](https://pi.dev/) and another provider’s model check it. It also sets the thinking level for each prompt.
 
 **Use public sessions only.** Pi shares history and tools across providers.
 
@@ -12,7 +12,9 @@ pi -e ./router.ts --model compainy/auto --compainy-config ./compainy.example.jso
 
 To skip the flag, save your config as `~/.pi/agent/compainy.json`, or as `.pi/compainy.json` in a trusted project.
 
-Everything else is optional, including roles, effort levels, and cooldowns. See `defaults` in [router.ts](router.ts). To add a role, give it models in `routes` and a description in `roles`.
+Everything else is optional, including roles, effort levels, and cooldowns. See `defaults` in [router.ts](router.ts). To add a role, give it models in `routes` and a description in `roles`. Add one only where a different model does better: each handoff loses the last model’s reasoning.
+
+Checks run after edits at medium effort or above, and use more of your quota. Set `"checks": 0` to turn them off.
 
 Run [`/skill:review-models`](.agents/skills/review-models/SKILL.md) here to have your models debate replacements.
 
@@ -20,9 +22,15 @@ Run [`/skill:review-models`](.agents/skills/review-models/SKILL.md) here to have
 
 ```mermaid
 flowchart TD
-    A{"New prompt?"} -->|Yes| B["Classify its role and effort"]
-    A -->|"No: tool loop, retry,<br/>or short follow-up"| C["Keep the current model and effort"]
-    B --> D["Use the role’s first suitable model,<br/>or the current one if its cache is warm<br/>and the scores are close"]
-    C -->|If unavailable| D
-    C & D --> E["Cap effort at your thinking level"]
+    A["Your prompt"] --> B{"Asking for a review?"}
+    B -->|No| C["General: learn, plan, and build"]
+    B -->|Yes| D["Review: another provider’s model"]
+    C --> E{"Edited files?"}
+    E -->|Yes| F["Check: another provider’s model"]
+    F -->|Problems| G["The first model verifies and fixes them"]
+    E -->|No| H["Done"]
+    F -->|None| H
+    G --> H
 ```
+
+If a model is unavailable, Compainy uses the next one in the role’s list. Your thinking level caps every step.
