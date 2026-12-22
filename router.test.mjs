@@ -1,6 +1,6 @@
 // node --test
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempDisposableSync, renameSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -30,7 +30,7 @@ function setup(models = [ask, build, fallback], options = { flag: example }) {
       findOfType: (type, provider, id) => ({ type, provider, id }),
       async classify(model, input) {
         calls.push({ model, input })
-        if (role === null) throw Error("offline")
+        if (role === null) return { stopReason: "error", answers: {} }
         const answers = {
           role: { type: "choice", choice: role, probabilities },
           effort: { type: "choice", choice: effort },
@@ -60,6 +60,12 @@ const config = (primary, classifier, code = "custom/code") => JSON.stringify({ c
   ask: [primary], build: [code], review: ["custom/check"],
 } })
 
+function setupWith(t, settings) {
+  const flag = join(workspace(t), "compainy.json")
+  writeFileSync(flag, JSON.stringify({ ...JSON.parse(readFileSync(example, "utf8")), ...settings }))
+  return setup(undefined, { flag })
+}
+
 test("config precedence respects project trust", async t => {
   const cwd = workspace(t)
   mkdirSync(join(cwd, ".pi"))
@@ -86,8 +92,7 @@ test("reloading config drops removed models and classifiers", async t => {
   const { state, ...previous } = await run()
   assert.equal(previous.model.id, "code")
   assert.deepEqual(calls[0].model, { type: "classifier", provider: "decisions", id: "nested/id" })
-  writeFileSync(flag + ".new", config("custom/other", undefined, "custom/chat"))
-  renameSync(flag + ".new", flag)
+  writeFileSync(flag, config("custom/other", undefined, "custom/chat"))
   assert.equal(await pick(), "other")
   assert.equal(await pick({ state, previous }), "other")
   assert.equal(await pick({ reason: "direct", previous }), "other")
@@ -100,11 +105,9 @@ test("config errors name the file and clear after repair", async t => {
   const { run, pick } = setup([model("custom", "chat")], { flag })
   await assert.rejects(run(), /bad\.json.*ENOENT/)
   for (const [text, error] of [
-    ["private input", /bad\.json: Invalid JSON\. See compainy\.example\.json$/],
-    ["{}", /bad\.json.*routes\.ask/],
-    [config("invalid"), /bad\.json.*routes\.ask/],
-    [config("compainy/auto"), /bad\.json.*routes\.ask/],
-    [config("custom/chat", "invalid"), /bad\.json.*classifier/],
+    ["private input", /bad\.json: Invalid JSON$/],
+    ["{}", /bad\.json: missing routes\.ask/],
+    ['{ "route": {} }', /bad\.json: unknown setting route/],
   ]) {
     writeFileSync(flag, text)
     await assert.rejects(run(), error)
@@ -217,4 +220,43 @@ test("vision and context preferences never empty the pool", async () => {
   assert.equal(await setup([build]).pick({ tokens: 150_000 }), build.id)
   assert.equal(await setup([ask]).pick(), ask.id)
   await assert.rejects(setup([]).pick(), /No available provider for build/)
+})
+
+test("custom roles and settings override the defaults", async t => {
+  const { run, pick, calls, messageEnd } = setupWith(t, {
+    defaultRole: "docs",
+    routes: { docs: ["claude-code-cli/fable"], build: ["openai-codex/gpt-6.3-astra", "claude-code-cli/fable"] },
+    roles: { docs: "Write docs." },
+    effort: { off: "Trivial.", high: "Hard." },
+    followUp: "^onward$",
+    promptHead: 6, promptTail: 1, priorPrompt: 0, toolNames: 0,
+    cooldownSeconds: 5, cooldownErrors: "teapot",
+    directModels: ["claude-code-cli/fable"], directThinking: "medium",
+  })
+  t.mock.timers.enable({ apis: ["Date"] })
+  const { state, ...previous } = await run({ effort: "off" })
+  assert.equal(previous.model.id, build.id)
+  assert.equal(previous.thinkingLevel, "off")
+  const { role, effort } = calls[0].input.questions
+  assert.deepEqual(role.criteria, { docs: "Write docs.", build: "Write code, edit files, test, or run commands." })
+  assert.deepEqual(effort.criteria, { off: "Trivial.", high: "Hard." })
+  assert.equal(await pick({ role: null }), fallback.id)
+
+  await run({ state, previous, messages: [user("Onward")] })
+  assert.equal(calls.length, 2)
+  await run({ state, previous, messages: [user("earlier"), { role: "toolResult", toolName: "bash" }, user("0123456789")] })
+  const { prompt, prior, tools } = calls[2].input.state
+  assert.deepEqual([prompt, prior, tools], ["012345…9", "", []])
+
+  const direct = await run({ reason: "direct", previous })
+  assert.equal(direct.model.id, fallback.id)
+  assert.equal(direct.thinkingLevel, "medium")
+
+  const message = { role: "assistant", provider: build.provider, model: build.id, stopReason: "error" }
+  messageEnd({ message: { ...message, errorMessage: "429" } })
+  assert.equal(await pick(), build.id)
+  messageEnd({ message: { ...message, errorMessage: "I'm a TEAPOT" } })
+  assert.equal(await pick(), fallback.id)
+  t.mock.timers.tick(5_000)
+  assert.equal(await pick(), build.id)
 })

@@ -10,19 +10,19 @@ Set your models and classifier in [compainy.example.json](compainy.example.json)
 pi -e ./router.ts --model compainy/auto --compainy-config ./compainy.example.json
 ```
 
+To skip the flag, save your config as `~/.pi/agent/compainy.json`, or as `.pi/compainy.json` in a trusted project.
+
+Everything else is optional, including roles, effort levels, and cooldowns. See `defaults` in [router.ts](router.ts). To add a role, give it models in `routes` and a description in `roles`.
+
 Run [`/skill:review-models`](.agents/skills/review-models/SKILL.md) here to have your models debate replacements.
 
 ## How it works
 
 ```mermaid
 flowchart TD
-    A["Pi requests compainy/auto"] --> B{"Tool loop, short follow-up,<br/>or transient retry?"}
-    B -->|Yes| C["Try to keep the current model and effort"]
-    B -->|No| D["Classify the prompt's role<br/>(ask, build, review) and effort"]
-    D --> E{"Warm prompt cache<br/>and close scores?"}
-    E -->|Yes| F["Favor the current role and model"]
-    E -->|No| G["Use the new role's models"]
-    F & G --> H["Prefer models that are off cooldown,<br/>accept images if needed,<br/>and fit the context"]
-    H --> I["Pick the favored model if it remains,<br/>else the first"]
-    C & I --> J["Cap effort at your thinking level"]
+    A{"New prompt?"} -->|Yes| B["Classify its role and effort"]
+    A -->|"No: tool loop, retry,<br/>or short follow-up"| C["Keep the current model and effort"]
+    B --> D["Use the role’s first suitable model,<br/>or the current one if its cache is warm<br/>and the scores are close"]
+    C -->|If unavailable| D
+    C & D --> E["Cap effort at your thinking level"]
 ```
