@@ -37,11 +37,12 @@ async function score(ctx: ExtensionContext, cases: Case[], flag: string) {
     const result = await route({ reason: "user", thinkingLevel: "high", messages, state: before && { role: before.role, key: "" } }, fake)
     times.push(performance.now() - started)
     if (answers?.stopReason !== "stop") failed++
+    const got = result.state?.role
     const gap = Math.abs(levels.indexOf(result.thinkingLevel) - levels.indexOf(wantEffort))
-    if (result.state?.role === wantRole) role++
+    if (got === wantRole) role++
     if (gap === 0) effort++
     if (gap <= 1) near++
-    if (result.state?.role !== wantRole || gap) misses.push(`${wantRole}/${wantEffort} got ${result.state?.role}/${result.thinkingLevel}: ${prompt.slice(0, 60)}`)
+    if (got !== wantRole || gap) misses.push(`${wantRole}/${wantEffort} got ${got}/${result.thinkingLevel}: ${prompt.slice(0, 60)}`)
   }
   times.sort((a, b) => a - b)
   const at = (q: number) => Math.round(times[Math.floor(q * (times.length - 1))])

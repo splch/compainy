@@ -18,7 +18,6 @@ function setup(models = [general, review, fallback], options = { flag: example }
   const calls = []
   const handlers = {}
   let route
-  const messageEnd = event => handlers.message_end(event)
   compainy({
     registerFlag(name) { assert.equal(name, "compainy-config") },
     getFlag() { return options.flag },
@@ -49,7 +48,7 @@ function setup(models = [general, review, fallback], options = { flag: example }
     return route({ reason: "user", messages: [user("Change it")], thinkingLevel: "high", ...request }, ctx)
   }
   const pick = async request => (await run(request)).model.id
-  return { run, pick, calls, messageEnd, handlers }
+  return { run, pick, calls, messageEnd: handlers.message_end, handlers }
 }
 
 function workspace(t) {
@@ -156,9 +155,9 @@ test("routing survives classifier errors and honors cancellation", async () => {
 
 test("a warm cache favors the current role in close calls", async t => {
   const models = [general, review, fallback]
-  const { run, pick } = setupWith(t, { cachePoints: 20 }, models)
-  const { state, ...previous } = await run()
-  function choose(cacheRead, ageMs, score) {
+  const sticky = setupWith(t, { cachePoints: 20 }, models)
+  const { state, ...previous } = await sticky.run()
+  function choose(cacheRead, ageMs, score, { pick } = sticky) {
     const last = { role: "assistant", timestamp: Date.now() - ageMs, usage: { cacheRead, cacheWrite: 0 } }
     const probabilities = { general: score, review: 1 - score }
     return pick({ previous, state, role: "general", probabilities, messages: [last, user("Explain it")] })
@@ -167,7 +166,7 @@ test("a warm cache favors the current role in close calls", async t => {
   assert.equal(await choose(50_000, 0, 0.9), general.id)
   assert.equal(await choose(50_000, 3_600_000, 0.51), general.id)
   assert.equal(await choose(0, 0, 0.51), general.id)
-  assert.equal(await setup(models).pick({ previous, state, role: "general", probabilities: { general: 0.51, review: 0.49 }, messages: [{ role: "assistant", timestamp: Date.now(), usage: { cacheRead: 50_000, cacheWrite: 0 } }, user("Explain it")] }), general.id)
+  assert.equal(await choose(50_000, 0, 0.51, setup(models)), general.id) // Off by default
   models.splice(models.indexOf(review), 1)
   assert.equal(await choose(50_000, 0, 0.51), general.id)
 })

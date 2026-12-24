@@ -30,7 +30,7 @@ const defaults = {
   priorPrompt: 300,
   toolNames: 4,
 
-  // After a run edits files at medium effort or above, another provider's model checks the work.
+  // After a run uses editTools at medium effort or above, a model checks the work, from another provider if available.
   // The original model then fixes the real problems.
   checks: 1, // Rounds per prompt. 0 turns this off.
   checkRole: "review",
@@ -42,7 +42,7 @@ const defaults = {
   // Prompts that keep the current role, model, and effort
   followUp: "^(yes|yep|ok(ay)?|sure|continue|proceed|go (ahead|on)|do (it|that)|keep going|next|again)( please)?[.!?]*$",
 
-  // Once cacheTokens are cached, switching roles takes a lead of cachePoints. 0 puts quality first.
+  // Once cacheTokens are cached, switching roles takes a lead of cachePoints. 0 ignores the cache.
   cachePoints: 0,
   cacheTokens: 32_000,
   cacheSeconds: 300, // For models that don't report a cache lifetime
@@ -153,13 +153,15 @@ export default function (pi: ExtensionAPI) {
   })
   pi.on("agent_before_settle", ({ outcome, entries }, ctx) => {
     if (outcome !== "completed" || ctx.model?.provider !== "compainy") return
-    if (step === "check") {
-      step = new RegExp(config.checkPassed, "i").test(reply) ? "work" : "fix"
-      if (step === "work") return
-    } else {
+    if (step !== "check") {
       if (!edited || rounds >= config.checks || !config.routes[config.checkRole] || level === "off" || level === "low") return
       step = "check"
       rounds++
+    } else if (new RegExp(config.checkPassed, "i").test(reply)) {
+      step = "work"
+      return
+    } else {
+      step = "fix"
     }
     moved = true
     edited = false
