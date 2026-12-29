@@ -33,4 +33,6 @@ flowchart TD
     G --> H
 ```
 
-If a model is unavailable, Compainy uses the next one in the role’s list. Your thinking level caps every step.
+Your thinking level caps every step. If a model is unavailable, hits a plan limit, or runs out of credits, Compainy tries the next model in that role. If none remain, Pi shows the last error.
+
+Set `cooldownErrors` to choose which errors trigger fallback and `cooldownSeconds` to set how long to skip the model (default 60 seconds).

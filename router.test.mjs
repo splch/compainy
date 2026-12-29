@@ -48,7 +48,15 @@ function setup(models = [general, review, fallback], options = { flag: example }
     return route({ reason: "user", messages: [user("Change it")], thinkingLevel: "high", ...request }, ctx)
   }
   const pick = async request => (await run(request)).model.id
-  return { run, pick, calls, messageEnd: handlers.message_end, handlers }
+  function fail({ provider, id }, errorMessage) {
+    const message = { role: "assistant", provider, model: id, content: [], stopReason: "error", errorMessage }
+    handlers.message_end({ message })
+    const context = { contextEntries: [{ sourceEntry: { id: "failed" }, messages: [message] }] }
+    return handlers.agent_before_settle({ outcome: "error", entries: [], context }, {
+      model: { provider: "compainy" }, modelRegistry: { getAvailable: () => models },
+    })
+  }
+  return { run, pick, calls, fail, messageEnd: handlers.message_end, handlers }
 }
 
 function workspace(t) {
@@ -206,6 +214,53 @@ test("a rate limit diverts requests for one minute", async t => {
   assert.equal(await pick(), previous.model.id)
 })
 
+test("a weekly limit switches models without reclassifying the prompt", async t => {
+  t.mock.timers.enable({ apis: ["Date"] })
+  const s = setup()
+  const first = await s.run({ role: "general", effort: "low" })
+  const weeklyLimit = "claude-code-pi: You've hit your weekly limit · resets Dec 31, 10pm (America/Los_Angeles) · out of usage credits"
+  assert.deepEqual(s.fail(first.model, weeklyLimit), {
+    entries: [{ type: "context_edit", targetId: "failed", replacement: null }], continue: true,
+  })
+  const next = await s.run({ state: first.state })
+  assert.equal(next.model, review)
+  assert.equal(next.state.role, "general")
+  assert.equal(next.thinkingLevel, "low")
+  assert.equal(s.calls.length, 1)
+  s.handlers.agent_settled()
+  assert.equal(await s.pick({ role: "general" }), review.id)
+  t.mock.timers.tick(60_000)
+  assert.equal(await s.pick({ role: "general" }), general.id)
+})
+
+test("after a tool call, fallback tries each model once even with no cooldown", async t => {
+  const s = setupWith(t, { cooldownSeconds: 0 })
+  const { state, ...previous } = await s.run({ role: "general" })
+  assert.ok(s.fail(previous.model, "You've hit your weekly limit"))
+  const next = await s.run({ reason: "continuation", previous, state })
+  assert.equal(next.model, review)
+  assert.equal(s.fail(next.model, "usage_limit_exceeded"), undefined)
+})
+
+test("unrelated errors and exhausted roles stop the run", async () => {
+  const s = setup([general, review])
+  await s.run({ role: "general" })
+  assert.equal(s.fail(general, "context length limit exceeded"), undefined)
+  await s.run()
+  assert.equal(s.fail(review, "out of usage credits"), undefined)
+  assert.equal(await s.pick({ reason: "direct", previous: { model: review } }), general.id)
+})
+
+test("a transient retry that ends in a bad request stops", async () => {
+  const models = [general]
+  const s = setup(models)
+  const { state, ...previous } = await s.run({ role: "general" })
+  const failed = { ...previous, message: { errorMessage: "429" } }
+  await s.run({ reason: "retry", failed, state })
+  models.push(review)
+  assert.equal(s.fail(general, "bad request"), undefined)
+})
+
 test("a successful response clears the cooldown early", async () => {
   const { run, pick, messageEnd } = setup()
   const { state, ...previous } = await run()
@@ -271,7 +326,7 @@ const says = text => ({ message: { role: "assistant", stopReason: "stop", conten
 const settle = ({ handlers }, outcome = "completed", provider = "compainy") =>
   handlers.agent_before_settle({ outcome, entries: [] }, { model: { provider } })
 
-test("another provider checks edited work, and the original model fixes it", async () => {
+async function startCheck() {
   const s = setup()
   s.handlers.input({ source: "interactive" })
   const { state, ...previous } = await s.run({ role: "general" })
@@ -285,6 +340,24 @@ test("another provider checks edited work, and the original model fixes it", asy
   assert.equal(reviewer.model.id, review.id)
   assert.equal(reviewer.thinkingLevel, "high")
   assert.equal(reviewer.state, state)
+  return { s, state, previous, reviewer }
+}
+
+test("a credit limit switches reviewers without changing who fixes the work", async () => {
+  const { s, state, previous, reviewer } = await startCheck()
+  assert.ok(s.fail(reviewer.model, "out of usage credits"))
+  await s.run({ reason: "direct" }) // Compaction must not consume the retry.
+  const next = await s.run({ reason: "continuation", state, previous })
+  assert.equal(next.model, fallback)
+  assert.equal(next.state, state)
+  assert.equal(next.thinkingLevel, "high")
+  s.messageEnd(says("Missed an edge case"))
+  assert.match(settle(s).entries[0].content, /^Verify each problem/)
+  assert.equal(await s.pick({ reason: "continuation", state, previous: next }), general.id)
+})
+
+test("another provider checks edited work, and the original model fixes it", async () => {
+  const { s, state, reviewer } = await startCheck()
   const during = { reason: "continuation", state, previous: { model: reviewer.model, thinkingLevel: "high" } }
   assert.equal(await s.pick(during), review.id)
   const failed = { ...during.previous, message: { errorMessage: "429" } }

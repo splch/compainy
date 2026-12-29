@@ -47,9 +47,13 @@ const defaults = {
   cacheTokens: 32_000,
   cacheSeconds: 300, // For models that don't report a cache lifetime
 
-  // Avoid a model for a while after these errors.
+  // Try the next model on these errors.
   cooldownSeconds: 60,
-  cooldownErrors: "\\b(401|402|403|429|503|529)\\b|rate[ _-]?limit|quota|overload|capacity|unauthorized|insufficient credits",
+  cooldownErrors: [
+    "\\b(401|402|403|429|503|529)\\b|quota|overload|capacity|unauthorized",
+    "(rate|usage)[ _-]?limit|(daily|weekly|monthly|session|plan) limit|hit your limit",
+    "(insufficient|out of) (usage )?credits|credit balance is too low",
+  ].join("|"),
 
   contextReserve: 16_384, // Tokens to keep free
   directModels: [] as string[], // For compaction and extension calls. Empty allows every routed model.
@@ -132,12 +136,23 @@ export default function (pi: ExtensionAPI) {
   pi.registerFlag("compainy-config", { type: "string", description: "Path to compainy.json" })
   let config = defaults
   const blockedUntil = new Map<string, number>()
+  const tried = new Set<string>() // One attempt per model, even with a zero cooldown.
   const healthy = (key: string) => (blockedUntil.get(key) ?? 0) <= Date.now()
+  const canRetry = (key: string) => healthy(key) && !tried.has(key)
   function coolDown(key: string, error = "") {
     if (!new RegExp(config.cooldownErrors, "i").test(error)) return false
     blockedUntil.set(key, Date.now() + config.cooldownSeconds * 1000)
+    tried.add(key)
     return true
   }
+
+  let lastRoute: { model: Request["model"], thinkingLevel: Request["thinkingLevel"], targets: string[] } | undefined
+  let pendingRetry: Request["failed"]
+  pi.on("agent_settled", () => {
+    tried.clear()
+    lastRoute = undefined
+    pendingRetry = undefined
+  })
 
   let step: "work" | "check" | "fix" = "work"
   let moved = false // The step changed since the last request.
@@ -151,8 +166,24 @@ export default function (pi: ExtensionAPI) {
     moved = edited = false
     rounds = 0
   })
-  pi.on("agent_before_settle", ({ outcome, entries }, ctx) => {
-    if (outcome !== "completed" || ctx.model?.provider !== "compainy") return
+  pi.on("agent_before_settle", ({ outcome, entries, context }, ctx) => {
+    if (ctx.model?.provider !== "compainy") return
+    // Pi doesn't retry exhausted plans. Omit the error to replay the prompt or tool results.
+    if (outcome === "error" && lastRoute && tried.has(id(lastRoute.model))) {
+      const { model, thinkingLevel, targets } = lastRoute
+      const last = context.contextEntries.findLast(entry => entry.messages.length)
+      const message = last?.messages.at(-1)
+      if (!last || message?.role !== "assistant" || message.stopReason !== "error") return
+      if (model.provider !== message.provider || model.id !== message.model) return
+      const available = ctx.modelRegistry.getAvailable()
+      if (!available.some(m => targets.includes(id(m)) && canRetry(id(m)))) return
+      pendingRetry = { model, thinkingLevel, message }
+      return {
+        entries: [...entries, { type: "context_edit", targetId: last.sourceEntry.id, replacement: null }],
+        continue: true,
+      }
+    }
+    if (outcome !== "completed") return
     if (step !== "check") {
       if (!edited || rounds >= config.checks || !config.routes[config.checkRole] || level === "off" || level === "low") return
       step = "check"
@@ -169,13 +200,16 @@ export default function (pi: ExtensionAPI) {
     return { entries: [...entries, { type: "custom_message", customType: `compainy-${step}`, content, display: true }], continue: true }
   })
 
-  // Catch failures Pi won't retry, such as exhausted credits.
   pi.on("message_end", ({ message: m }) => {
     if (m.role === "toolResult" && !m.isError && config.editTools.includes(m.toolName)) edited = true
     if (m.role !== "assistant") return
     reply = m.content.filter(b => b.type === "text").map(b => b.text).join("\n")
     const key = `${m.provider}/${m.model}`
-    if (m.stopReason === "error") coolDown(key, m.errorMessage)
+    if (m.stopReason === "error") {
+      if (!coolDown(key, m.errorMessage)) lastRoute = undefined
+      return
+    }
+    tried.clear()
     if (m.stopReason === "stop" || m.stopReason === "toolUse") blockedUntil.delete(key)
   })
 
@@ -183,6 +217,10 @@ export default function (pi: ExtensionAPI) {
     provider: "compainy", id: "auto", name: "Compainy", thinkingLevels: levels,
     async route(request, ctx) {
       config = loadConfig(ctx, pi.getFlag("compainy-config") as string | undefined)
+      if (pendingRetry && request.reason !== "direct") {
+        request = { ...request, reason: "retry", failed: pendingRetry }
+        pendingRetry = undefined
+      }
       const { routes } = config
       const { reason, previous, failed, messages, thinkingLevel: ceiling } = request
       const state = request.state && routes[request.state.role] ? request.state : undefined
@@ -224,7 +262,7 @@ export default function (pi: ExtensionAPI) {
         const matches = pool.filter(test)
         if (matches.length) pool = matches
       }
-      prefer(m => healthy(id(m)))
+      prefer(m => blocked ? canRetry(id(m)) : healthy(id(m)))
       if (maker && !direct && role === config.checkRole) prefer(m => m.provider !== maker.split("/")[0])
       if (messages.some(m => Array.isArray(m.content) && m.content.some(b => b.type === "image"))) {
         prefer(m => m.input.includes("image"))
@@ -237,7 +275,10 @@ export default function (pi: ExtensionAPI) {
       const effort = direct ? config.directThinking : checking ? "high" : choice === null ? prior : choice?.effort
       const thinkingLevel = levels.find(level => level === effort || level === ceiling) ?? ceiling
       const key = id(model)
-      if (!direct && step === "work") level = thinkingLevel
+      if (!direct) {
+        lastRoute = { model, thinkingLevel, targets }
+        if (step === "work") level = thinkingLevel
+      }
       trace("%j", { reason, step, prev, choice, role, failedId, key, thinkingLevel })
       const unchanged = checking || !targets.includes(key) || (state?.role === role && state.key === key)
       return { model, thinkingLevel, state: unchanged ? state : { role, key, maker: role === config.checkRole ? maker : key } }
