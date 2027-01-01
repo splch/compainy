@@ -115,7 +115,7 @@ async function* dispatch(logins: Login[], session: Session | undefined, ...[mode
   const previous = last && `${last.provider}/${last.model}`;
   const continuing = messages.findLast(m => m.role !== "system")?.role === "toolResult";
   const models = await Promise.all(logins.map(async entry => {
-    const provider = await loadProvider(entry.ref.info.value.providerType);
+    const provider = await loadProvider(entry.ref.info.value.providerType).catch(() => undefined);
     if (!provider?.auth.oauth?.isSubscription) return [];
     const budget = AbortSignal.any([AbortSignal.timeout(2000), ...(signal ? [signal] : [])]);
     const watch = await entry.ref.models?.watch(withAbortSignal(budget, BACKGROUND_CONTEXT)).catch(() => undefined);
@@ -186,6 +186,12 @@ async function* dispatch(logins: Login[], session: Session | undefined, ...[mode
   }
   signal?.throwIfAborted();
   if (checking) {
+    for (const entry of logins) {
+      const provider = entry.ref.info.value.providerType;
+      if (!outcomes.has(entry) && !authors.some(m => m.provider === provider) &&
+          config.routes[config.checkRole].some(key => key.startsWith(`${provider}/`)))
+        outcomes.set(entry, "model unavailable");
+    }
     const summary = [...new Set([...outcomes].map(([e, r]) => `${e.ref.info.value.providerType}: ${r}`))].join("; ");
     yield reviewNotice(model, summary || "no independent provider available");
     return;

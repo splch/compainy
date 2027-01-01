@@ -15,6 +15,7 @@ let fail, calls = [], problem = 'request failed';
 const providersCalled = () => calls.map(([id]) => id);
 mock.module('@earendil-works/pi-roam/v1/worker', { exports: { ...worker, async loadProvider(id) {
   const provider = await worker.loadProvider(id);
+  if (fail === 'missing' && id === 'openai-codex') return { ...provider, getModels: () => [] };
   return { ...provider, async *streamSimple(model, context, options) {
     calls.push([id, options.reasoning, options.maxTokens, context.messages, model.contextWindow]);
     assert.equal(options.apiKey ?? options.headers.Authorization, 'fixture');
@@ -118,6 +119,9 @@ async function unavailable(reason, history = reviewing) {
 assert.equal((await stream(reviewing).result()).provider, codex.provider);
 assert.equal((await ask(check, [long])).provider, gemini.provider);
 hold(codexLogin, claudeLogin);
+fail = 'missing';
+await unavailable('openai-codex: model unavailable');
+fail = undefined;
 await unavailable('openai-codex: conversation too long', [long, request]);
 hold(codexLogin, claudeLogin, googleLogin);
 for (const clean of ['No issues found.', '**No issues found.**', 'Ran tests.\n\nNo issues found.'])

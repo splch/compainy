@@ -1,6 +1,6 @@
 {
   "name": "compainy-roam",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Route work, research and independent reviews through subscription logins in this place.",
   "keywords": ["pi-roam-plugin"],
