@@ -306,9 +306,11 @@ await unavailable('openai-codex: conversation too long', [{ ...task, content: 'x
 await unavailable('no independent provider available', [task, reader, summary, request]);
 assert.deepEqual(calls, []);
 
-// Honor contextWindow overrides configured on Roam model providers.
+// Honor contextWindow overrides configured on Roam model providers without watching excluded authors or leaking watches.
 const earlier = { role: 'user', content: 'Earlier rule.' };
-let stopped = 0;
+let stopped = 0, authorWatched = 0;
+const watchedAuthor = login('anthropic');
+watchedAuthor.ref.models = { watch: async () => { authorWatched++; return { value: { rows: [] }, stop: async () => {} }; } };
 const wideCodex = login('openai-codex');
 wideCodex.ref.models = {
   watch: async () => ({
@@ -316,7 +318,7 @@ wideCodex.ref.models = {
     stop: async () => { stopped++; },
   }),
 };
-hold(claudeLogin, wideCodex, googleLogin);
+hold(watchedAuthor, wideCodex, googleLogin);
 calls = [];
 const wideChat = [earlier, task, used(opus, 600_000), request];
 assert.equal((await stream(wideChat).result()).provider, codex.provider);
@@ -324,9 +326,24 @@ assert.deepEqual(providersCalled(), [codex.provider]);
 assert.equal(calls[0][3].length, wideChat.length);
 assert.equal(calls[0][4], 872_000);
 assert.equal(stopped, 1);
+assert.equal(authorWatched, 0);
+// A watch that throws while reading rows is still stopped in finally.
+let leakedStopped = 0;
+const throwingWatch = login('openai-codex');
+throwingWatch.ref.models = {
+  watch: async () => ({ get value() { throw new Error('boom'); }, stop: async () => { leakedStopped++; } }),
+};
+hold(throwingWatch);
+assert.match((await ask('build')).errorMessage, /boom/);
+assert.equal(leakedStopped, 1);
+hold(claudeLogin, wideCodex, googleLogin);
 calls = [];
 assert.equal((await stream([earlier, task, used(opus, 900_000), request]).result()).provider, gemini.provider);
 assert.deepEqual(providersCalled(), [gemini.provider]);
+// Without in-memory session state, fix recovers the original author instead of routing back to the reviewer.
+const fixHistory = [task, { ...used(gemini, 100), model: gemini.id }, request, { ...used(opus, 100), model: opus.id }, { role: 'user', content: fix }];
+assert.equal((await stream(fixHistory).result()).provider, gemini.provider);
+assert.notEqual((await ask(fix, [{ ...used(opus, 100), model: opus.id }])).provider, opus.provider);
 const brokenModels = login('openai-codex');
 brokenModels.ref.models = { watch: async () => { throw new Error('unavailable'); } };
 hold(brokenModels);
@@ -396,4 +413,18 @@ assert.deepEqual(await generate(4, checked), { provider: gemini.provider, effort
 assert.deepEqual(await generate(4, [...checked, user(fix)]), { provider: codex.provider, effort: 'medium', next: undefined });
 assert.equal((await generate(4, [user('build again')])).provider, codex.provider);
 assert.equal((await generate(5, [user('build again')])).provider, opus.provider);
+// Downstream beforeRequest shallow clones keep session state; compaction (cacheRetention: none) runs direct.
+const flags = new Map();
+const hookApi = { conversationId: 1, models: registry, agent: async () => ({ model, thinkingLevel: 'high' }),
+  memo: (name, value) => value === ctx ? flags.get(name) : flags.set(name, value) };
+const prepared = await hooks.beforeRequest({ messages: [user('continue')] }, hookApi, ctx);
+const cloned = { messages: prepared.messages.map(m => ({ ...m })) };
+assert.equal((await provider.streamSimple(model, cloned, { reasoning: 'high', sessionId: '1' }).result()).provider, gemini.provider);
+assert.equal(calls.at(-1)[1], 'medium');
+await provider.streamSimple(model, { messages: [user('Summarize')] }, { reasoning: 'high', sessionId: '1', cacheRetention: 'none' }).result();
+assert.equal(calls.at(-1)[1], worker.clampThinkingLevel(opus, 'off'));
+// When no classifier model is offered in Roam, follow-up turns still use offline rules.
+typed.value = { async model() { throw new Error('not offered'); } };
+assert.equal((await generate(6, [user('build it')])).provider, opus.provider);
+assert.equal((await generate(6, [user('review server.ts')])).provider, codex.provider);
 console.log('Roam and cross-adapter tests passed');

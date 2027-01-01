@@ -85,14 +85,29 @@ function reviewNotice(model: Request[0], reason: string) {
   return { type: "done", reason: "stop", message } as const;
 }
 
+// Honor per-model contextWindow overrides configured on the Roam provider.
+async function withWindow(ref: Login["ref"], base: Request[0], signal?: AbortSignal) {
+  const budget = AbortSignal.any([AbortSignal.timeout(2000), ...(signal ? [signal] : [])]);
+  const watch = await ref.models?.watch(withAbortSignal(budget, BACKGROUND_CONTEXT)).catch(() => undefined);
+  try {
+    const window = watch?.value.rows.find(m => m.model === base.id)?.contextWindow;
+    return window && window > 0 ? { ...base, contextWindow: window } : base;
+  } finally {
+    await watch?.stop().catch(() => undefined);
+  }
+}
+
 type Session = { state?: State, choice?: Choice, blocked: Map<string, number> };
+const sessionTag = Symbol("compainy");
+type TaggedMessage = Request[1]["messages"][number] & { [sessionTag]?: Session };
+
 async function* dispatch(logins: Login[], session: Session | undefined, ...[model, context, options]: Request) {
   const { messages } = context;
   const { signal, reasoning = "off", maxTokens = Infinity } = options ?? {};
   signal?.throwIfAborted();
   const turn = messages.findLastIndex(m => m.role === "user");
-  // Compaction has a provider session but no generation hook. Standalone calls use local rules.
-  const direct = !session && !!options?.sessionId;
+  // Compaction disables prompt caching and skips generation hooks.
+  const direct = !session && options?.cacheRetention === "none";
   session ??= { blocked: new Map(), choice: direct ? undefined : await classify(config, messages) };
   const step = direct ? "work" : phase(text(messages[turn]));
   const checking = step === "check";
@@ -114,22 +129,20 @@ async function* dispatch(logins: Login[], session: Session | undefined, ...[mode
   const last = messages.findLast(m => m.role === "assistant");
   const previous = last && `${last.provider}/${last.model}`;
   const continuing = messages.findLast(m => m.role !== "system")?.role === "toolResult";
+  let state = session.state;
+  if (!state && step === "fix") {
+    const checkTurn = messages.slice(0, turn).findLastIndex(m => m.role === "user" && text(m) === review);
+    const maker = checkTurn > 0 ? messages.slice(0, checkTurn).findLast(m => m.role === "assistant") : undefined;
+    if (maker?.provider && maker.model) state = { role: config.defaultRole, key: `${maker.provider}/${maker.model}` };
+  }
   const models = await Promise.all(logins.map(async entry => {
     const provider = await loadProvider(entry.ref.info.value.providerType).catch(() => undefined);
     if (!provider?.auth.oauth?.isSubscription) return [];
-    const budget = AbortSignal.any([AbortSignal.timeout(2000), ...(signal ? [signal] : [])]);
-    const watch = await entry.ref.models?.watch(withAbortSignal(budget, BACKGROUND_CONTEXT)).catch(() => undefined);
-    const rows = watch?.value.rows;
-    await watch?.stop().catch(() => undefined);
-    return provider.getModels().filter(m => keys.includes(id(m))).map(base => {
-      const window = rows?.find(m => m.model === base.id)?.contextWindow;
-      const target = window && window > 0 ? { ...base, contextWindow: window } : base;
-      return { ...target, entry, service: provider, target };
-    });
+    return provider.getModels().filter(m => keys.includes(id(m))).map(target => ({ ...target, entry, service: provider, target }));
   }));
   const plan = route(config, models.flat(), {
     messages, step, direct, previous, lock: continuing && !direct ? previous : undefined, ceiling: reasoning,
-    state: session.state, blocked: session.blocked, authors: authors.map(m => m.provider),
+    state, blocked: session.blocked, authors: authors.map(m => m.provider),
     choice: continuing || step !== "work" ? undefined : session.choice,
   });
   const sorted = plan.candidates;
@@ -140,12 +153,16 @@ async function* dispatch(logins: Login[], session: Session | undefined, ...[mode
     ? sorted.flatMap(candidate => inputs.map(input => ({ candidate, input })))
     : inputs.flatMap(input => sorted.map(candidate => ({ candidate, input })));
   const outcomes = new Map<Login, string>();
+  const resolved = new Map<Login, Request[0]>();
 
-  for (const { candidate: { entry, target, service: provider }, input } of attempts) {
+  for (const { candidate: { entry, target: base, service: provider }, input } of attempts) {
     signal?.throwIfAborted();
     const prev = outcomes.get(entry);
     if (prev && prev !== "conversation too long") continue;
     const { ref } = entry;
+    const target = resolved.get(entry) ?? await withWindow(ref, base, signal);
+    signal?.throwIfAborted();
+    resolved.set(entry, target);
     if (!fits(target, input.tokens, reserve)) { outcomes.set(entry, "conversation too long"); continue; }
     const login = await ref.authorize?.({}, ctx).catch(() => undefined);
     signal?.throwIfAborted();
@@ -209,11 +226,9 @@ async function* dispatch(logins: Login[], session: Session | undefined, ...[mode
 export default defineFacet((host, self) => {
   let held: readonly Login[] = [];
   const sessions = new Map<number, Session>();
-  // Durable copies the messages array, not its elements. Bind only the request copy.
-  const requests = new WeakMap<object, Session>();
   thingHarness(self, ModelProvider, things => { held = things; return {}; });
   const stream: Provider["streamSimple"] = (model, context, options) => {
-    const session = requests.get(context.messages.at(-1)!);
+    const session = (context.messages.at(-1) as TaggedMessage | undefined)?.[sessionTag];
     return lazyStream(model, async () => dispatch(subscriptions(held), session, model, context, options), undefined, options?.signal);
   };
   self.contribute(ModelProviderCode, [{ kind: Auto.name, load: async () => ({
@@ -237,8 +252,8 @@ export default defineFacet((host, self) => {
             const [provider, ...name] = key.split("/");
             const login = held.findLast(t => t.kind === `pi.providers.${provider}` && t.granted.has("use") && t.ref.info.value.status === "signedIn");
             if (!login || !typed.value) return;
-            const model = await typed.value.model(login.thing as ProviderId, name.join("/") as ModelId, "classifier", ctx);
-            return api.models.classify(model, input, { signal: ctx.abortSignal });
+            const model = await typed.value.model(login.thing as ProviderId, name.join("/") as ModelId, "classifier", ctx).catch(() => undefined);
+            if (model) return api.models.classify(model, input, { signal: ctx.abortSignal });
           });
           ctx?.abortSignal?.throwIfAborted();
         }
@@ -247,8 +262,7 @@ export default defineFacet((host, self) => {
         const rounds = start < 0 ? config.checks : messages.slice(start).filter(m => m.role === "user" && text(m) === review).length;
         if (step === "check" || edited && new Set(subscriptions(held).map(t => t.kind)).size > 1)
           await api.memo("compainy.turn", { step, effort: session.state?.effort ?? thinkingLevel, edited, rounds }, ctx);
-        const last = { ...messages.at(-1)! };
-        requests.set(last, session);
+        const last = { ...messages.at(-1)!, [sessionTag]: session };
         return { messages: [...messages.slice(0, -1), last] };
       },
       async onYield(answer, api, ctx) {

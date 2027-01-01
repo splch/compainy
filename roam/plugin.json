@@ -1,7 +1,7 @@
 {
   "name": "home.compainy",
   "title": "Compainy",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Route work, research and independent reviews through subscription logins in this place.",
   "icon": "auto_awesome",
   "requires": ["pi.providers", "pi.harness"]

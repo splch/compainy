@@ -158,6 +158,7 @@ test("routing survives classifier errors and honors cancellation", async () => {
   const { run, pick } = setup()
   const { state } = await run()
   assert.equal(await pick({ role: null }), general.id)
+  assert.equal(await pick({ state, role: null, messages: [user("Also look at server.ts")] }), review.id)
   assert.equal(await pick({ state, role: "constructor" }), review.id)
   await assert.rejects(run({ role: null, signal: AbortSignal.abort() }), { name: "AbortError" })
 })
@@ -277,12 +278,12 @@ test("a successful response clears the cooldown early", async () => {
   assert.equal(await pick(), review.id)
 })
 
-test("prefer vision, but never exceed the context window", async () => {
+test("vision and context preferences never empty the pool", async () => {
   const { pick } = setup()
   assert.equal(await pick({ messages: [user([{ type: "image" }])] }), general.id)
   assert.equal(await pick({ messages: [user([{ type: "text", text: "Build this" }, { type: "image" }])] }), fallback.id)
   assert.equal(await pick({ tokens: 150_000 }), fallback.id)
-  await assert.rejects(setup([review]).pick({ tokens: 150_000 }), /sufficient context/)
+  assert.equal(await setup([review]).pick({ tokens: 150_000 }), review.id)
   assert.equal(await setup([fallback]).pick(), fallback.id)
   await assert.rejects(setup([]).pick(), /No available provider for review/)
 })
@@ -386,8 +387,27 @@ test("checks stop when work passes and skip work that doesn't need them", async 
   }
   await work("medium")
   assert.ok(settle(s))
+  s.messageEnd(says("`No problems found.` Added a toggle."))
+  assert.equal(settle(s), undefined)
+  s.handlers.input({ source: "extension" })
+  assert.equal((await s.run({ role: "general", effort: "medium" })).model, general)
+  await work("medium")
+  assert.ok(settle(s))
+  s.messageEnd(says("No problems found in worker.ts, except server.ts is broken."))
+  assert.match(settle(s).entries[0].content, /^Verify each problem/)
+  await work("medium")
+  assert.ok(settle(s))
+  s.messageEnd(says("Checked worker.ts:\nNo problems found in worker.ts.\nChecked server.ts:\n1. Crash."))
+  assert.match(settle(s).entries[0].content, /^Verify each problem/)
+  await work("medium")
+  assert.ok(settle(s))
   s.messageEnd(says("**No problems found.** Added a toggle."))
   assert.equal(settle(s), undefined)
+  await work("medium")
+  assert.equal(s.handlers.agent_before_settle({ outcome: "completed", entries: [] }, {
+    model: { provider: "compainy" }, modelRegistry: { getAvailable: () => [general, review] },
+    getContextUsage: () => ({ tokens: 120_000 }),
+  }), undefined)
   await work("low")
   assert.equal(settle(s), undefined)
   await work("high", { message: { ...edit.message, isError: true } })

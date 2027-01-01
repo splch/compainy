@@ -27,7 +27,7 @@ export const defaults = {
   editTools: ["edit", "write"],
   checkPrompt: "Check the work above against my request. Don't trust its claims: read the changed files and run the relevant tests. Look for missed requirements, wrong assumptions, bugs, and broken existing behavior. Don't edit files. List each problem with evidence. If there are none, reply `No problems found.` and sum up the change in a sentence.",
   fixPrompt: "Verify each problem reported above. Fix the real ones and run the relevant tests. Then sum up the finished work, and say which reports you rejected and why.",
-  checkPassed: "(?:^|\\n)[ \t*_]*(?:no problems found\\b|no issues found[.*_]*$)",
+  checkPassed: "^[\\s*_`'\"]*no problems found(?:[.!?*_`'\"]+(?:\\s|$)|$)|(?:^|\\n)[ \\t*_`'\"]*no (?:problems|issues) found[.!?*_`'\"]*$",
 
   // Prompts that keep the current role, model, and effort
   followUp: "^(yes|yep|ok(ay)?|sure|continue|proceed|go (ahead|on)|do (it|that)|keep going|next|again)( please)?[.!?]*$",
@@ -104,12 +104,15 @@ export async function classify(c: Config, messages: readonly Message[], prior?: 
   const prompt = prompts.at(-1)
   if (!prompt || (prior && new RegExp(c.followUp, "i").test(prompt))) return
   if (!c.classifier) return { role: c.defaultRole }
-  const result = await ask?.(c.classifier, questions(c, messages, prompts, prior)).catch(() => undefined)
-  const { role, effort } = result?.answers ?? {}
-  if (role?.type === "choice" && role.choice && Object.hasOwn(c.routes, role.choice))
-    return { role: role.choice, scores: role.probabilities, effort: effort?.choice }
-  if (role && prior) return
-  // Offline fallback. A request to implement research is still work.
+  let failed = false
+  const result = await ask?.(c.classifier, questions(c, messages, prompts, prior)).catch(() => { failed = true; return undefined })
+  if (result !== undefined || failed) {
+    const { role, effort } = result?.answers ?? {}
+    if (role?.type === "choice" && role.choice && Object.hasOwn(c.routes, role.choice))
+      return { role: role.choice, scores: role.probabilities, effort: effort?.choice }
+    return
+  }
+  // Offline fallback when no classifier model is available. A request to implement research is still work.
   const task = /\b(build|implement|change|fix)\b/i.test(prompt) ? c.defaultRole :
     /\b(review|audit|critique)\b/i.test(prompt) ? c.checkRole :
     /\b(research|compare|sources)\b/i.test(prompt) ? "research" : c.defaultRole
@@ -159,12 +162,14 @@ export function route<T extends Model>(c: Config, models: readonly T[], request:
   const image = messages.some(m => Array.isArray(m.content) && m.content.some(b => b.type === "image"))
   const maker = state?.role === c.checkRole ? state.maker : state?.key
   const authors = request.authors ?? (maker ? [maker.split("/")[0]] : [])
-  const pool = models.filter(m => keys.includes(id(m)) && (!checking || authors.length && !authors.includes(m.provider)) &&
-    (request.tokens === undefined || fits(m, request.tokens, request.reserve ?? c.contextReserve)))
+  const pool = models.filter(m => keys.includes(id(m)) && (!checking || authors.length && !authors.includes(m.provider)))
   function rank(m: T) {
     const key = id(m)
-    const same = role === c.checkRole && !direct && m.provider === maker?.split("/")[0]
-    return [key !== lock, !healthy(key), same, image && !m.input.includes("image"), key !== preferred, keys.indexOf(key)]
+    const tooLarge = request.tokens !== undefined && !fits(m, request.tokens, request.reserve ?? c.contextReserve)
+    const same = !direct && (role === c.checkRole
+      ? m.provider === maker?.split("/")[0]
+      : request.step === "fix" && !preferred && !lock && m.provider === previous?.split("/")[0])
+    return [tooLarge, key !== lock, !healthy(key), same, image && !m.input.includes("image"), key !== preferred, keys.indexOf(key)]
   }
   // Stable sorting preserves host order for two accounts with the same model.
   const candidates = pool.sort((a, b) => {

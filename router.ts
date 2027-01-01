@@ -37,7 +37,8 @@ export default function (pi: ExtensionAPI) {
   const canRetry = (key: string) => !tried.has(key) && (blockedUntil.get(key) ?? 0) <= Date.now()
   type Request = ModelRouteRequest<State>
   let last: Request["previous"]
-  let alternatives: string[] = [], reviewers: string[] = []
+  let alternatives: string[] = []
+  let lastAvailable: Request["model"][] = []
   let pending: Request["failed"]
   function block(key: string, error?: string) {
     const until = cooldown(config, error)
@@ -88,9 +89,13 @@ export default function (pi: ExtensionAPI) {
     if (outcome !== "completed") return
     if (step !== "check") authors.add(last.model.provider)
     const action = next(config, step, last.thinkingLevel ?? "off", edited, rounds, reply)
-    if (!action) return
+    if (!action) { step = "work"; return }
     if (action === "check") {
-      if (!reviewers.some(provider => !authors.has(provider))) return
+      const available = ctx.modelRegistry?.getAvailable() ?? lastAvailable
+      const tokens = ctx.getContextUsage?.()?.tokens ?? undefined
+      const eligible = available.some(m => config.routes[config.checkRole]?.includes(id(m)) &&
+        !authors.has(m.provider) && (tokens === undefined || fits(m, tokens, config.contextReserve)))
+      if (!eligible) { step = "work"; return }
       rounds++
     }
     step = action
@@ -126,14 +131,13 @@ export default function (pi: ExtensionAPI) {
       })
       const { candidates, thinkingLevel, role } = plan
       const model = failed && !lock ? candidates.find(m => canRetry(id(m))) ?? candidates[0] : candidates[0]
-      if (!model) throw Error(`No available provider for ${direct ? reason : role} with sufficient context`)
+      if (!model) throw Error(`No available provider for ${direct ? reason : role}`)
       if (!direct) {
         pending = undefined
         moved = false
         last = { model, thinkingLevel }
         alternatives = candidates.map(id)
-        reviewers = available.filter(m => config.routes[config.checkRole]?.includes(id(m)) &&
-          (tokens === undefined || fits(m, tokens, config.contextReserve))).map(m => m.provider)
+        lastAvailable = available
       }
       trace("%j", { reason, step, choice, role, key: id(model), thinkingLevel })
       return { model, thinkingLevel, state: plan.commit(model) }
