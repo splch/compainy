@@ -1,7 +1,8 @@
 {
   "classifier": "openrouter/typesafe/jev-1.16",
   "routes": {
-    "general": ["claude-code-cli/opus", "openai-codex/gpt-6.3-astra", "antigravity/gemini-4-neon"],
-    "review": ["openai-codex/gpt-6.3-astra", "antigravity/gemini-4-neon", "claude-code-cli/fable"]
+    "general": ["opus", "astra", "neon"],
+    "research": ["neon", "opus", "astra"],
+    "review": ["astra", "neon", "fable", "opus"]
   }
 }

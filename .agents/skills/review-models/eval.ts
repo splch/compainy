@@ -1,31 +1,18 @@
 // EVAL='{"split":"tune","configs":["compainy.example.json"],"classifiers":[]}' pi -ne -e .agents/skills/review-models/eval.ts --no-mcp --no-session -p x </dev/null
 // Scores classifiers and configs on the made-up prompts in prompts.json, through the real router.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
-import compainy from "../../../router.ts"
+import { classify, configure, route, type Config } from "../../../core.ts"
 
 type Case = [role: string, effort: string, prompt: string, before?: { role: string, prompt: string, tools: string[] }]
 const levels = ["off", "low", "medium", "high"]
 
-async function score(ctx: ExtensionContext, cases: Case[], flag: string) {
-  let route: any, answers: any
-  compainy({ registerFlag() {}, on() {}, getFlag: () => flag, registerVirtualModel: (m: any) => { route = m.route } } as any)
-  const { routes } = JSON.parse(readFileSync(flag, "utf8"))
-  const models = Object.values(routes).flat().map(key => {
-    const [provider, ...id] = (key as string).split("/")
-    return { provider, id: id.join("/"), input: ["text", "image"], contextWindow: 1e6 }
-  })
-  const modelRegistry = {
-    getAvailable: () => models,
-    findOfType: (...args: any) => (ctx.modelRegistry.findOfType as any)(...args),
-    async classify(...args: any) {
-      answers = await (ctx.modelRegistry.classify as any)(...args)
-      return answers
-    },
-  }
-  const fake = { modelRegistry, cwd: ctx.cwd, isProjectTrusted: () => false, getContextUsage: () => undefined }
+async function score(ctx: ExtensionContext, cases: Case[], config: Config) {
+  const [provider, ...id] = config.classifier.split("/")
+  const model = ctx.modelRegistry.findOfType("classifier", provider, id.join("/"))
+  if (!model) throw Error(`Missing classifier: ${config.classifier}`)
+  let error: string | undefined
   let role = 0, effort = 0, near = 0, failed = 0
   const times: number[] = [], misses: string[] = []
   for (const [wantRole, wantEffort, prompt, before] of cases) {
@@ -34,10 +21,15 @@ async function score(ctx: ExtensionContext, cases: Case[], flag: string) {
       { role: "user", content: prompt },
     ]
     const started = performance.now()
-    const result = await route({ reason: "user", thinkingLevel: "high", messages, state: before && { role: before.role, key: "" } }, fake)
+    const state = before && { role: before.role, key: "" }
+    const choice = await classify(config, messages, state, async (_, input) => {
+      const result = await ctx.modelRegistry.classify(model, input)
+      if (result.stopReason !== "stop") { failed++; error = result.errorMessage }
+      return result
+    })
+    const result = route(config, [], { messages, state, choice, ceiling: "high" })
     times.push(performance.now() - started)
-    if (answers?.stopReason !== "stop") failed++
-    const got = result.state?.role
+    const got = result.role
     const gap = Math.abs(levels.indexOf(result.thinkingLevel) - levels.indexOf(wantEffort))
     if (got === wantRole) role++
     if (gap === 0) effort++
@@ -46,24 +38,20 @@ async function score(ctx: ExtensionContext, cases: Case[], flag: string) {
   }
   times.sort((a, b) => a - b)
   const at = (q: number) => Math.round(times[Math.floor(q * (times.length - 1))])
-  return { role, effort, near, failed, of: cases.length, p50: at(.5), p95: at(.95), misses, error: failed ? answers?.errorMessage : undefined }
+  return { role, effort, near, failed, of: cases.length, p50: at(.5), p95: at(.95), misses, error }
 }
 
 export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_, ctx) => {
     const { split = "tune", configs = ["compainy.example.json"], classifiers = [], verbose } = JSON.parse(process.env.EVAL ?? "{}")
     const cases = JSON.parse(readFileSync(join(import.meta.dirname, "prompts.json"), "utf8"))[split]
-    const dir = mkdtempSync(join(tmpdir(), "compainy-eval-"))
-    await Promise.all(configs.map(async (file: string, n: number) => {
+    await Promise.all(configs.map(async (file: string) => {
       const config = JSON.parse(readFileSync(file, "utf8"))
-      await Promise.all((classifiers.length ? classifiers : [config.classifier]).map(async (classifier: string, i: number) => {
-        const flag = join(dir, `${n}-${i}.json`)
-        writeFileSync(flag, JSON.stringify({ ...config, classifier }))
-        const { misses, ...totals } = await score(ctx, cases, flag)
+      await Promise.all((classifiers.length ? classifiers : [config.classifier]).map(async (classifier: string) => {
+        const { misses, ...totals } = await score(ctx, cases, configure({ ...config, classifier }))
         process.stderr.write(JSON.stringify({ file, classifier, ...totals }) + (verbose ? `\n  ${misses.join("\n  ")}` : "") + "\n")
       }))
     }))
-    rmSync(dir, { recursive: true })
     process.exit()
   })
 }

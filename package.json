@@ -1,0 +1,24 @@
+{
+  "name": "compainy",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Provider-independent model routing and review for agents",
+  "keywords": ["pi-package"],
+  "exports": { ".": "./dist/core.js", "./pi": "./dist/router.js" },
+  "files": ["dist/*.js", "dist/*.d.ts", "compainy.example.json"],
+  "pi": { "extensions": ["./dist/router.js"] },
+  "scripts": {
+    "build": "tsc router.ts --rewriteRelativeImportExtensions --outDir dist --target es2023 --module nodenext --strict --declaration --skipLibCheck && npm run build:roam",
+    "build:roam": "esbuild roam/worker.ts --bundle --format=esm --external:@earendil-works/pi-roam/* --outfile=dist/roam/worker.ts && cp roam/*.json roam/README.md roam/plugin.ts roam/web.tsx roam/server.ts dist/roam/",
+    "prepack": "npm run build",
+    "test": "tsc && node --test router.test.mjs && npm run test:roam",
+    "test:roam": "npm run build:roam && node --experimental-test-module-mocks roam.mjs"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-roam": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "typescript": "^5.9.3",
+    "esbuild": "0.28.2"
+  }
+}

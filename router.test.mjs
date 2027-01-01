@@ -8,6 +8,7 @@ import compainy from "./router.ts"
 
 const model = (provider, id) => ({ provider, id, input: ["text"], contextWindow: 128_000 })
 const general = model("claude-code-cli", "opus")
+const research = model("antigravity", "gemini-4-neon")
 const review = model("openai-codex", "gpt-6.3-astra")
 const fallback = { ...model("claude-code-cli", "fable"), input: ["text", "image"], contextWindow: 256_000 }
 const user = content => ({ role: "user", content })
@@ -183,8 +184,9 @@ test("tool loops, follow-ups, and transient retries stay on the current model", 
   const { run, calls } = setup()
   const { state, ...previous } = await run({ effort: "low" })
   const failed = { ...previous, message: { errorMessage: "connection reset" } }
+  assert.equal((await run({ reason: "continuation", state, previous, tokens: 150_000 })).model, fallback)
   for (const request of [
-    { reason: "continuation", previous, tokens: 150_000 },
+    { reason: "continuation", previous, tokens: 80_000 },
     { messages: [user("Go ahead!")], previous, role: "general" },
     { reason: "retry", failed },
   ]) {
@@ -247,7 +249,10 @@ test("unrelated errors and exhausted roles stop the run", async () => {
   await s.run({ role: "general" })
   assert.equal(s.fail(general, "context length limit exceeded"), undefined)
   await s.run()
-  assert.equal(s.fail(review, "out of usage credits"), undefined)
+  assert.ok(s.fail(review, "out of usage credits"))
+  const only = setup([review])
+  await only.run()
+  assert.equal(only.fail(review, "out of usage credits"), undefined)
   assert.equal(await s.pick({ reason: "direct", previous: { model: review } }), general.id)
 })
 
@@ -272,12 +277,12 @@ test("a successful response clears the cooldown early", async () => {
   assert.equal(await pick(), review.id)
 })
 
-test("vision and context preferences never empty the pool", async () => {
+test("prefer vision, but never exceed the context window", async () => {
   const { pick } = setup()
   assert.equal(await pick({ messages: [user([{ type: "image" }])] }), general.id)
   assert.equal(await pick({ messages: [user([{ type: "text", text: "Build this" }, { type: "image" }])] }), fallback.id)
   assert.equal(await pick({ tokens: 150_000 }), fallback.id)
-  assert.equal(await setup([review]).pick({ tokens: 150_000 }), review.id)
+  await assert.rejects(setup([review]).pick({ tokens: 150_000 }), /sufficient context/)
   assert.equal(await setup([fallback]).pick(), fallback.id)
   await assert.rejects(setup([]).pick(), /No available provider for review/)
 })
@@ -327,7 +332,7 @@ const settle = ({ handlers }, outcome = "completed", provider = "compainy") =>
   handlers.agent_before_settle({ outcome, entries: [] }, { model: { provider } })
 
 async function startCheck() {
-  const s = setup()
+  const s = setup([general, review, fallback, research])
   s.handlers.input({ source: "interactive" })
   const { state, ...previous } = await s.run({ role: "general" })
   s.messageEnd(edit)
@@ -348,7 +353,7 @@ test("a credit limit switches reviewers without changing who fixes the work", as
   assert.ok(s.fail(reviewer.model, "out of usage credits"))
   await s.run({ reason: "direct" }) // Compaction must not consume the retry.
   const next = await s.run({ reason: "continuation", state, previous })
-  assert.equal(next.model, fallback)
+  assert.equal(next.model, research)
   assert.equal(next.state, state)
   assert.equal(next.thinkingLevel, "high")
   s.messageEnd(says("Missed an edge case"))
@@ -361,7 +366,7 @@ test("another provider checks edited work, and the original model fixes it", asy
   const during = { reason: "continuation", state, previous: { model: reviewer.model, thinkingLevel: "high" } }
   assert.equal(await s.pick(during), review.id)
   const failed = { ...during.previous, message: { errorMessage: "429" } }
-  assert.equal(await s.pick({ reason: "retry", state, failed }), fallback.id)
+  assert.equal(await s.pick({ reason: "retry", state, failed }), research.id)
 
   s.messageEnd(says("1. It loses cents."))
   assert.match(settle(s).entries[0].content, /^Verify each problem/)
@@ -403,4 +408,23 @@ test("a provider never reviews its own work while another is available", async (
   assert.equal(first.model.id, fallback.id)
   assert.equal(await pick({ role: "review", state: first.state, previous: first }), fallback.id)
   assert.equal(await setup([review]).pick({ role: "review", state, previous }), review.id)
+})
+
+test("automatic checks exclude all authors, including other models from the same provider", async () => {
+  const s = setup()
+  const first = await s.run({ role: "general" })
+  s.messageEnd({ message: { ...says("").message, provider: general.provider, model: general.id } })
+  assert.ok(s.fail(first.model, "429"))
+  const second = await s.run({ state: first.state })
+  assert.equal(second.model, review)
+  s.messageEnd(edit)
+  assert.equal(settle(s), undefined)
+})
+
+test("a limit after partial output cannot trigger a replay", async () => {
+  const s = setup()
+  await s.run({ role: "general" })
+  s.messageEnd({ message: { ...says("partial").message, provider: general.provider, model: general.id,
+    stopReason: "error", errorMessage: "429" } })
+  assert.equal(settle(s, "error"), undefined)
 })

@@ -65,7 +65,7 @@
       <div>
         <p class="eyebrow"><i></i>Routing demo</p>
         <h2 id="how-title">How it works</h2>
-        <p>A classifier assigns each prompt a role, General or Review, and a thinking level. Compainy picks an available model from that role’s list. After file edits at medium thinking or above, a review model checks the work, from another provider if one is available. The first model then fixes any real problems.</p>
+        <p>A classifier assigns each prompt a role (General, Research, or Review) and a thinking level. Compainy picks an available model from that role’s list. After file edits at medium thinking or above, another provider checks the work if available. The first model then fixes any real problems.</p>
         <p>Choose a task, then take the primary model offline to see the fallback. The demo runs in your browser and sends no prompts.</p>
       </div>
       <div class="panel demo">
@@ -87,7 +87,7 @@
         <p class="eyebrow"><i></i>Get started</p>
         <h2 id="start-title">Quickstart</h2>
         <p>Install <a href="https://pi.dev/">Pi</a> and sign in to your model providers.</p>
-        <p>Clone the repo, then edit <a href="https://github.com/splch/compainy/blob/main/compainy.example.json">compainy.example.json</a>. List each role’s <code>provider/model</code> IDs in order of preference. Set the classifier ID or omit <code>classifier</code> to route new prompts to General.</p>
+        <p>Clone the repo, then edit <a href="https://github.com/splch/compainy/blob/main/compainy.example.json">compainy.example.json</a>. List each role’s aliases or <code>provider/model</code> IDs in order of preference. Set the classifier ID or omit <code>classifier</code> to route new prompts to General.</p>
         <p class="notice"><strong>Use public sessions only.</strong> Pi shares session history and tools across providers.</p>
       </div>
       <div class="panel terminal">

@@ -1,0 +1,5 @@
+{
+  "compilerOptions": {"resolveJsonModule": true},
+  "extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
+  "include": ["*.ts", "roam/*.tsx", "roam/*.ts", ".agents/skills/review-models/eval.ts"]
+}
