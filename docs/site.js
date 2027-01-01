@@ -266,6 +266,7 @@ document.addEventListener('click', event => {
 // Illustrative routes from compainy.example.json, not live requests.
 const routes = {
   general: ['Add a dark mode toggle to the header.', 'claude-code-cli/opus', 'openai-codex/gpt-6.3-astra'],
+  research: ['Compare current SQLite WAL backup tools and limits.', 'antigravity/gemini-4-neon', 'claude-code-cli/opus'],
   review: ['Check this patch for race conditions.', 'openai-codex/gpt-6.3-astra', 'antigravity/gemini-4-neon'],
 }
 const roles = document.querySelectorAll('[data-role]')
